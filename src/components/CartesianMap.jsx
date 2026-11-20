@@ -1,0 +1,535 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+
+function getSignalColor(rssi) {
+  if (rssi === null || rssi === undefined) return '#64748b';
+  if (rssi >= -82) return '#10b981'; // Emerald (guclu)
+  if (rssi >= -90) return '#38bdf8'; // Cyan (orta)
+  if (rssi >= -95) return '#f59e0b'; // Amber (zayif)
+  return '#f43f5e'; // Rose (cok zayif)
+}
+
+export default function CartesianMap({
+  beacons,
+  receiver,
+  showCircles,
+  showMotionBlur,
+  selectedBeaconId,
+  onSelectBeacon
+}) {
+  const bounds = useMemo(() => {
+    let maxX = 4.0;
+    let maxY = 3.0;
+    beacons.forEach((b) => {
+      if (b.x > maxX) maxX = Math.ceil(b.x);
+      if (b.y > maxY) maxY = Math.ceil(b.y);
+    });
+    return { minX: 0, maxX, minY: 0, maxY };
+  }, [beacons]);
+
+  const vbWidth = 560;
+  const vbHeight = 450;
+  const padLeft = 58;
+  const padRight = 54;
+  const padTop = 58;
+  const padBottom = 56;
+
+  const plotW = vbWidth - padLeft - padRight;
+  const plotH = vbHeight - padTop - padBottom;
+
+  const spanX = bounds.maxX - bounds.minX;
+  const spanY = bounds.maxY - bounds.minY;
+  const scale = Math.min(plotW / spanX, plotH / spanY);
+  const drawW = spanX * scale;
+  const drawH = spanY * scale;
+  const originX = padLeft + (plotW - drawW) / 2;
+  const originY = padTop + (plotH - drawH) / 2 + drawH;
+
+  const toSvgX = (x) => originX + (x - bounds.minX) * scale;
+  const toSvgY = (y) => originY - (y - bounds.minY) * scale;
+
+  // 60 FPS yumusak interpolasyon + Bullet-Trace (fade-in / fade-out) kuyrugu
+  const targetRef = useRef({ x: receiver.x, y: receiver.y });
+  const currentRef = useRef({ x: receiver.x, y: receiver.y, heading: 0 });
+  const trailRef = useRef([]);
+  const [renderState, setRenderState] = useState({
+    x: receiver.x,
+    y: receiver.y,
+    speed: 0,
+    heading: 0,
+    now: 0,
+    trail: []
+  });
+
+  useEffect(() => {
+    targetRef.current = { x: receiver.x, y: receiver.y };
+  }, [receiver.x, receiver.y]);
+
+  useEffect(() => {
+    let rafId;
+    let lastTime = performance.now();
+
+    const tick = (now) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      const cur = currentRef.current;
+      const tgt = targetRef.current;
+
+      // Ustelsel yumusak gecis
+      const smoothFactor = 1 - Math.exp(-5.0 * dt);
+      const nextX = cur.x + (tgt.x - cur.x) * smoothFactor;
+      const nextY = cur.y + (tgt.y - cur.y) * smoothFactor;
+
+      const vx = dt > 0.001 ? (nextX - cur.x) / dt : 0;
+      const vy = dt > 0.001 ? (nextY - cur.y) / dt : 0;
+      const speed = Math.hypot(vx, vy);
+
+      if (speed > 0.04) {
+        cur.heading = Math.atan2(-vy, vx) * (180 / Math.PI);
+      }
+
+      cur.x = nextX;
+      cur.y = nextY;
+
+      // Bullet-trace zaman damgali iz tamponu (1.1 sn icinde yumusakca fade-out)
+      const maxAgeMs = 1100;
+      trailRef.current.push({ x: nextX, y: nextY, t: now });
+      while (
+        trailRef.current.length > 36 ||
+        (trailRef.current.length > 1 && now - trailRef.current[0].t > maxAgeMs)
+      ) {
+        trailRef.current.shift();
+      }
+
+      setRenderState({
+        x: nextX,
+        y: nextY,
+        speed,
+        heading: cur.heading,
+        now,
+        trail: [...trailRef.current]
+      });
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const xTicks = [];
+  for (let x = 0; x <= bounds.maxX + 0.001; x += 0.5) {
+    xTicks.push(Number(x.toFixed(2)));
+  }
+  const yTicks = [];
+  for (let y = 0; y <= bounds.maxY + 0.001; y += 0.5) {
+    yTicks.push(Number(y.toFixed(2)));
+  }
+
+  const rx = toSvgX(renderState.x);
+  const ry = toSvgY(renderState.y);
+  const hudOffsetY = ry < padTop + 42 ? 32 : -30;
+
+  // Bullet-tracer segmentleri: kuyrukta ince + seffaf (fade-out), ucta parlak + genis (fade-in)
+  const tracerSegments = useMemo(() => {
+    const pts = renderState.trail;
+    if (pts.length < 2) return [];
+    const maxAgeMs = 1100;
+    const segs = [];
+
+    for (let i = 1; i < pts.length; i++) {
+      const p1 = pts[i - 1];
+      const p2 = pts[i];
+      const ageRatio = Math.max(0, 1 - (renderState.now - p2.t) / maxAgeMs);
+      const posRatio = i / (pts.length - 1); // 0 (kuyruk) -> 1 (alici ucu)
+
+      // Smooth fade-in (uc kisma dogru) ve smooth fade-out (kuyrukta)
+      const life = ageRatio * posRatio;
+      const fadeEnvelope = Math.pow(life, 1.55);
+
+      if (fadeEnvelope < 0.015) continue;
+
+      segs.push({
+        x1: toSvgX(p1.x),
+        y1: toSvgY(p1.y),
+        x2: toSvgX(p2.x),
+        y2: toSvgY(p2.y),
+        outerWidth: 1.5 + fadeEnvelope * 10.5,
+        coreWidth: 0.6 + fadeEnvelope * 3.6,
+        outerOpacity: fadeEnvelope * 0.42,
+        coreOpacity: fadeEnvelope * 0.92
+      });
+    }
+    return segs;
+  }, [renderState.trail, renderState.now, scale, originX, originY]);
+
+  return (
+    <div className="relative flex w-full h-full flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-[#080d1a] shadow-[inset_0_0_70px_rgba(6,182,212,0.06)]">
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(14,165,233,0.08),transparent_68%)]" />
+
+      <div className="relative flex flex-1 items-center justify-center p-1 sm:p-2 min-h-0">
+        <svg
+          viewBox={`0 0 ${vbWidth} ${vbHeight}`}
+          className="w-full h-full select-none"
+          preserveAspectRatio="xMidYMid meet"
+        >
+          <defs>
+            {/* Bullet tracer dis parlama blurlamasi */}
+            <filter id="tracerGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur in="SourceGraphic" stdDeviation="3.2" />
+            </filter>
+
+            <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="2.6" result="blur" />
+              <feMerge>
+                <feMergeNode in="blur" />
+                <feMergeNode in="SourceGraphic" />
+              </feMerge>
+            </filter>
+
+            <radialGradient id="receiverCore" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="45%" stopColor="#22d3ee" />
+              <stop offset="100%" stopColor="#0284c7" />
+            </radialGradient>
+
+            <linearGradient id="roomFill" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="rgba(15, 23, 42, 0.72)" />
+              <stop offset="100%" stopColor="rgba(7, 13, 28, 0.9)" />
+            </linearGradient>
+
+            <marker id="axisArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8" />
+            </marker>
+          </defs>
+
+          {/* Oda Alani */}
+          <rect
+            x={toSvgX(bounds.minX)}
+            y={toSvgY(bounds.maxY)}
+            width={drawW}
+            height={drawH}
+            fill="url(#roomFill)"
+            stroke="rgba(56, 189, 248, 0.25)"
+            strokeWidth="1.5"
+            rx="4"
+          />
+
+          {/* Dikey Grid (X) */}
+          {xTicks.map((x) => {
+            const sx = toSvgX(x);
+            const isMajor = Math.abs(x - Math.round(x)) < 0.01;
+            return (
+              <g key={`gx-${x}`}>
+                <line
+                  x1={sx}
+                  y1={toSvgY(bounds.minY)}
+                  x2={sx}
+                  y2={toSvgY(bounds.maxY)}
+                  stroke={isMajor ? 'rgba(148, 163, 184, 0.18)' : 'rgba(148, 163, 184, 0.07)'}
+                  strokeWidth={isMajor ? 1 : 0.75}
+                  strokeDasharray={isMajor ? undefined : '3 4'}
+                />
+                {isMajor && (
+                  <text
+                    x={sx}
+                    y={originY + 22}
+                    textAnchor="middle"
+                    className="fill-slate-400 font-mono text-[13px] font-medium"
+                  >
+                    {x.toFixed(0)}m
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {/* Yatay Grid (Y) */}
+          {yTicks.map((y) => {
+            const sy = toSvgY(y);
+            const isMajor = Math.abs(y - Math.round(y)) < 0.01;
+            return (
+              <g key={`gy-${y}`}>
+                <line
+                  x1={toSvgX(bounds.minX)}
+                  y1={sy}
+                  x2={toSvgX(bounds.maxX)}
+                  y2={sy}
+                  stroke={isMajor ? 'rgba(148, 163, 184, 0.18)' : 'rgba(148, 163, 184, 0.07)'}
+                  strokeWidth={isMajor ? 1 : 0.75}
+                  strokeDasharray={isMajor ? undefined : '3 4'}
+                />
+                {isMajor && (
+                  <text
+                    x={originX - 12}
+                    y={sy + 4.5}
+                    textAnchor="end"
+                    className="fill-slate-400 font-mono text-[13px] font-medium"
+                  >
+                    {y.toFixed(0)}m
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {/* Kartezyen X ve Y Ana Eksenleri */}
+          <line
+            x1={originX}
+            y1={originY}
+            x2={toSvgX(bounds.maxX) + 22}
+            y2={originY}
+            stroke="#38bdf8"
+            strokeWidth="2"
+            markerEnd="url(#axisArrow)"
+          />
+          <line
+            x1={originX}
+            y1={originY}
+            x2={originX}
+            y2={toSvgY(bounds.maxY) - 22}
+            stroke="#38bdf8"
+            strokeWidth="2"
+            markerEnd="url(#axisArrow)"
+          />
+
+          <text x={toSvgX(bounds.maxX) + 26} y={originY + 5} className="fill-cyan-400 font-mono text-[13px] font-bold">
+            +X
+          </text>
+          <text x={originX} y={toSvgY(bounds.maxY) - 30} textAnchor="middle" className="fill-cyan-400 font-mono text-[13px] font-bold">
+            +Y
+          </text>
+
+          {/* Trilaterasyon Mesafe Cemberleri */}
+          {showCircles &&
+            beacons.map((b) => {
+              if (!b.active || !b.distance) return null;
+              const bx = toSvgX(b.x);
+              const by = toSvgY(b.y);
+              const rPx = Math.min(b.distance, 6.5) * scale;
+              const color = getSignalColor(b.rssi);
+              return (
+                <circle
+                  key={`ring-${b.id}`}
+                  cx={bx}
+                  cy={by}
+                  r={rPx}
+                  fill="none"
+                  stroke={color}
+                  strokeOpacity={selectedBeaconId === b.id ? 0.6 : 0.22}
+                  strokeWidth={selectedBeaconId === b.id ? 2 : 1.2}
+                  strokeDasharray="5 5"
+                />
+              );
+            })}
+
+          {/* Beacon -> Alici Kesikli Cizgileri + Cizgi Uzerinde Ayni Renkte Mesafe Yazisi */}
+          {receiver.valid &&
+            beacons
+              .filter((b) => b.active)
+              .map((b) => {
+                const bx = toSvgX(b.x);
+                const by = toSvgY(b.y);
+                const color = getSignalColor(b.rssi);
+
+                // Anlik haritadaki mesafe (veya olculen mesafe)
+                const distLabel =
+                  b.distance !== null && b.distance !== undefined
+                    ? `${b.distance.toFixed(2)} m`
+                    : `${Math.hypot(renderState.x - b.x, renderState.y - b.y).toFixed(2)} m`;
+
+                // Kesikli cizginin tam orta noktasi ve okunabilir acisi
+                const mx = (bx + rx) / 2;
+                const my = (by + ry) / 2;
+                let angle = Math.atan2(ry - by, rx - bx) * (180 / Math.PI);
+                if (angle > 90) angle -= 180;
+                if (angle < -90) angle += 180;
+
+                const segLen = Math.hypot(rx - bx, ry - by);
+
+                return (
+                  <g key={`link-${b.id}`}>
+                    <line
+                      x1={bx}
+                      y1={by}
+                      x2={rx}
+                      y2={ry}
+                      stroke={color}
+                      strokeOpacity="0.45"
+                      strokeWidth="1.4"
+                      strokeDasharray="4 4"
+                    />
+                    {segLen > 44 && (
+                      <text
+                        x={mx}
+                        y={my - 5}
+                        textAnchor="middle"
+                        transform={`rotate(${angle.toFixed(1)}, ${mx.toFixed(1)}, ${my.toFixed(1)})`}
+                        fill={color}
+                        fillOpacity="0.92"
+                        className="font-mono text-[10.5px] font-semibold"
+                        style={{
+                          paintOrder: 'stroke',
+                          stroke: '#080d1a',
+                          strokeWidth: 3.5,
+                          strokeLinejoin: 'round'
+                        }}
+                      >
+                        {distLabel}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+
+          {/* BEACON SEMBOLLERI (Elmas RF Anten Dugumu) */}
+          {beacons.map((b) => {
+            const bx = toSvgX(b.x);
+            const by = toSvgY(b.y);
+            const color = b.active ? getSignalColor(b.rssi) : '#64748b';
+            const isSelected = selectedBeaconId === b.id;
+
+            const labelOffsetY = b.y > bounds.maxY * 0.65 ? -26 : 26;
+            const labelOffsetX = b.x < 0.3 ? 16 : b.x > bounds.maxX - 0.3 ? -16 : 0;
+
+            return (
+              <g
+                key={`beacon-${b.id}`}
+                transform={`translate(${bx}, ${by})`}
+                onClick={() => onSelectBeacon(isSelected ? null : b.id)}
+                className="cursor-pointer"
+              >
+                {b.active && (
+                  <circle r="13" fill="none" stroke={color} strokeWidth="1.5" className="beacon-pulse" />
+                )}
+
+                {isSelected && (
+                  <circle r="20" fill="none" stroke="#f8fafc" strokeOpacity="0.65" strokeWidth="1.5" strokeDasharray="3 3" />
+                )}
+
+                <polygon
+                  points="0,-13 13,0 0,13 -13,0"
+                  fill="#0b1224"
+                  stroke={color}
+                  strokeWidth="2.2"
+                  filter="url(#softGlow)"
+                />
+
+                <circle r="3" fill={color} />
+                <path d="M -5 -1.5 A 5 5 0 0 1 5 -1.5" fill="none" stroke={color} strokeWidth="1.3" strokeLinecap="round" />
+
+                <g transform={`translate(${labelOffsetX}, ${labelOffsetY})`}>
+                  <rect
+                    x="-26"
+                    y="-10"
+                    width="52"
+                    height="20"
+                    rx="6"
+                    fill="rgba(8, 13, 26, 0.92)"
+                    stroke={color}
+                    strokeOpacity="0.65"
+                    strokeWidth="1.1"
+                  />
+                  <text y="4" textAnchor="middle" className="fill-slate-100 font-mono text-[12px] font-bold">
+                    B{String(b.id).padStart(2, '0')}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+
+          {/* ============================================================
+              BULLET TRACER EFEKTI (Smooth Tapered Fade-In / Fade-Out)
+             ============================================================ */}
+          {showMotionBlur && tracerSegments.length > 0 && (
+            <g>
+              {/* Dis yumusak parlama (blurlu tracer halesi) */}
+              <g filter="url(#tracerGlow)">
+                {tracerSegments.map((s, idx) => (
+                  <line
+                    key={`tr-out-${idx}`}
+                    x1={s.x1}
+                    y1={s.y1}
+                    x2={s.x2}
+                    y2={s.y2}
+                    stroke="#22d3ee"
+                    strokeWidth={s.outerWidth}
+                    strokeOpacity={s.outerOpacity}
+                    strokeLinecap="round"
+                  />
+                ))}
+              </g>
+
+              {/* Ic sicak mermi izi cekirdegi (parlak beyaz-cyan ince kuyruk) */}
+              <g>
+                {tracerSegments.map((s, idx) => (
+                  <line
+                    key={`tr-core-${idx}`}
+                    x1={s.x1}
+                    y1={s.y1}
+                    x2={s.x2}
+                    y2={s.y2}
+                    stroke="#e0f2fe"
+                    strokeWidth={s.coreWidth}
+                    strokeOpacity={s.coreOpacity}
+                    strokeLinecap="round"
+                  />
+                ))}
+              </g>
+            </g>
+          )}
+
+          {/* Net Alici Sembolu (Keskin & Net) */}
+          <g transform={`translate(${rx}, ${ry})`}>
+            <circle r="15" fill="rgba(6, 182, 212, 0.14)" stroke="#22d3ee" strokeWidth="1.8" />
+            <line x1="-20" y1="0" x2="-11" y2="0" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
+            <line x1="11" y1="0" x2="20" y2="0" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
+            <line x1="0" y1="-20" x2="0" y2="-11" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
+            <line x1="0" y1="11" x2="0" y2="20" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
+
+            {renderState.speed > 0.05 && (
+              <g transform={`rotate(${renderState.heading})`}>
+                <polygon points="23,0 16,-4 16,4" fill="#f8fafc" />
+              </g>
+            )}
+
+            <circle r="6.5" fill="url(#receiverCore)" stroke="#ffffff" strokeWidth="1.8" />
+
+            <g transform={`translate(0, ${hudOffsetY})`}>
+              <rect
+                x="-58"
+                y="-12"
+                width="116"
+                height="23"
+                rx="7"
+                fill="rgba(6, 182, 212, 0.22)"
+                stroke="#22d3ee"
+                strokeWidth="1.2"
+              />
+              <text y="3.5" textAnchor="middle" className="fill-white font-mono text-[12px] font-bold">
+                ({renderState.x.toFixed(2)}, {renderState.y.toFixed(2)}) m
+              </text>
+            </g>
+          </g>
+        </svg>
+      </div>
+
+      {/* Alt Lejant Cubugu */}
+      <div className="flex items-center justify-between border-t border-slate-800/80 bg-slate-950/75 px-3 py-2 text-[11px] text-slate-300">
+        <div className="flex items-center gap-3.5">
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block h-2.5 w-2.5 rotate-45 border border-emerald-400 bg-slate-900" />
+            <span>Beacon</span>
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block h-2.5 w-2.5 rounded-full border border-white bg-cyan-400 shadow-[0_0_6px_#22d3ee]" />
+            <span>Alıcı</span>
+          </span>
+        </div>
+        <span className="font-mono text-[10.5px] text-slate-500">
+          {bounds.maxX.toFixed(1)}m × {bounds.maxY.toFixed(1)}m
+        </span>
+      </div>
+    </div>
+  );
+}

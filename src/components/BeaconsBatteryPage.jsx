@@ -1,14 +1,14 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
-  Radio,
   BatteryFull,
   BatteryMedium,
   BatteryLow,
   BatteryWarning,
   RotateCcw,
-  Maximize2,
   Signal,
-  Power
+  Power,
+  Pencil,
+  Check
 } from 'lucide-react';
 
 function getBatteryVisual(pct) {
@@ -44,6 +44,14 @@ function getBatteryVisual(pct) {
   };
 }
 
+function getRssiBadge(rssi, active) {
+  if (!active) return 'text-slate-500 border-slate-700/60 bg-slate-900/60';
+  if (rssi >= -82) return 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
+  if (rssi >= -90) return 'text-cyan-300 border-cyan-500/40 bg-cyan-500/10';
+  if (rssi >= -95) return 'text-amber-300 border-amber-500/40 bg-amber-500/10';
+  return 'text-rose-300 border-rose-500/40 bg-rose-500/10';
+}
+
 export default function BeaconsBatteryPage({
   room,
   onChangeRoom,
@@ -51,11 +59,8 @@ export default function BeaconsBatteryPage({
   onUpdateBeacon,
   onResetDefaults
 }) {
-  const enabledCount = beacons.filter((b) => b.enabled).length;
-  const activeCount = beacons.filter((b) => b.active).length;
-  const lowBatBeacons = beacons.filter(
-    (b) => b.enabled && b.batteryPercent !== null && b.batteryPercent !== undefined && b.batteryPercent <= 20
-  );
+  const [editMode, setEditMode] = useState(false);
+  const visibleBeacons = editMode ? beacons : beacons.filter((b) => b.enabled);
 
   const handleRoomNum = (field, raw) => {
     const val = parseFloat(raw);
@@ -70,34 +75,45 @@ export default function BeaconsBatteryPage({
   };
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-[1200px] flex-col gap-3 overflow-y-auto pb-4 pr-0.5">
-      {/* UST OZET & ODA BOYUTU KARTI */}
-      <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-4 shadow-lg">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400">
-              <Maximize2 className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-bold text-white">Oda Boyutları & Verici Yerleşimi</h2>
-              <p className="text-[11px] text-slate-400">
-                Değişiklikler telefona otomatik kaydedilir ve haritayı anında günceller
-              </p>
-            </div>
-          </div>
-
-          <button
-            onClick={onResetDefaults}
-            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-cyan-500/40 hover:text-white transition"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>Varsayılana Dön</span>
-          </button>
+    <div className="mx-auto flex h-full w-full max-w-[960px] flex-col gap-3 overflow-y-auto pb-4 pr-0.5">
+      {/* SADE UST BASLIK + DUZENLE BUTONU */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/60 px-4 py-3">
+        <div>
+          <h2 className="text-sm font-bold text-white">Beacon Düğümleri & Pil Durumu</h2>
+          <p className="text-[11px] text-slate-400">
+            Oda: {room.maxX.toFixed(1)}m × {room.maxY.toFixed(1)}m (Z={room.fixedZ.toFixed(1)}m)
+          </p>
         </div>
 
-        <div className="grid grid-cols-3 gap-2.5">
-          <label className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2">
-            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda Genişliği (X m)</span>
+        <div className="flex items-center gap-2">
+          {editMode && (
+            <button
+              onClick={onResetDefaults}
+              className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Sıfırla</span>
+            </button>
+          )}
+          <button
+            onClick={() => setEditMode((v) => !v)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+              editMode
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'
+            }`}
+          >
+            {editMode ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
+            <span>{editMode ? 'Kaydet & Kapat' : 'Konumları Düzenle'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* DUZENLEME MODUNDA ODA BOYUTU */}
+      {editMode && (
+        <div className="grid grid-cols-3 gap-2 rounded-2xl border border-cyan-500/25 bg-slate-900/70 p-3">
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda X (m)</span>
             <input
               type="number"
               step="0.5"
@@ -105,11 +121,11 @@ export default function BeaconsBatteryPage({
               max="50"
               value={room.maxX}
               onChange={(e) => handleRoomNum('maxX', e.target.value)}
-              className="mt-1 w-full bg-transparent font-mono text-base font-bold text-cyan-300 outline-none"
+              className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-cyan-300 outline-none"
             />
           </label>
-          <label className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2">
-            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda Uzunluğu (Y m)</span>
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda Y (m)</span>
             <input
               type="number"
               step="0.5"
@@ -117,11 +133,11 @@ export default function BeaconsBatteryPage({
               max="50"
               value={room.maxY}
               onChange={(e) => handleRoomNum('maxY', e.target.value)}
-              className="mt-1 w-full bg-transparent font-mono text-base font-bold text-emerald-300 outline-none"
+              className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-emerald-300 outline-none"
             />
           </label>
-          <label className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2">
-            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Sabit Yükseklik (Z m)</span>
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+            <span className="block text-[10px] uppercase tracking-wider text-slate-400">Sabit Z (m)</span>
             <input
               type="number"
               step="0.1"
@@ -129,27 +145,15 @@ export default function BeaconsBatteryPage({
               max="10"
               value={room.fixedZ}
               onChange={(e) => handleRoomNum('fixedZ', e.target.value)}
-              className="mt-1 w-full bg-transparent font-mono text-base font-bold text-violet-300 outline-none"
+              className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-violet-300 outline-none"
             />
           </label>
         </div>
+      )}
 
-        {/* Durum Ozeti */}
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-emerald-300">
-            Canlı Sinyal: {activeCount} / {enabledCount} Etkin
-          </span>
-          {lowBatBeacons.length > 0 && (
-            <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 font-mono text-rose-300">
-              Düşük Pil: {lowBatBeacons.map((b) => `B${String(b.id).padStart(2, '0')}`).join(', ')}
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* BEACON KONUM GIRISI & CANLI PIL KARTLARI (B01 - B10) */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-2">
-        {beacons.map((b) => {
+      {/* SADE BEACON & PIL KARTLARI (3. FOTODAKI TEMIZ STIL) */}
+      <div className="space-y-2">
+        {visibleBeacons.map((b) => {
           const hasBat = b.batteryPercent !== null && b.batteryPercent !== undefined;
           const batVis = getBatteryVisual(hasBat ? b.batteryPercent : null);
           const BatIcon = batVis.Icon;
@@ -159,76 +163,75 @@ export default function BeaconsBatteryPage({
               key={b.id}
               className={`rounded-2xl border p-3.5 transition ${
                 b.enabled
-                  ? 'border-slate-700/90 bg-slate-900/75'
-                  : 'border-slate-800/60 bg-slate-950/50 opacity-65'
+                  ? 'border-slate-800/90 bg-slate-950/70'
+                  : 'border-slate-800/50 bg-slate-950/40 opacity-55'
               }`}
             >
-              {/* Ust Satir: Isim, Canli Durum, Ac/Kapa */}
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span
                     className={`inline-block h-2.5 w-2.5 rotate-45 border ${
                       b.active
-                        ? 'border-emerald-400 bg-emerald-400/35 shadow-[0_0_8px_#10b981]'
-                        : b.enabled
-                          ? 'border-cyan-500/60 bg-slate-800'
-                          : 'border-slate-700 bg-slate-900'
+                        ? 'border-emerald-400 bg-emerald-400/30 shadow-[0_0_8px_#10b981]'
+                        : 'border-slate-600 bg-slate-800'
                     }`}
                   />
-                  <span className="font-mono text-sm font-bold text-white">{b.name}</span>
-                  {b.active && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-cyan-300">
-                      <Signal className="h-3 w-3" />
-                      {b.rssi?.toFixed(1)} dBm · {b.distance?.toFixed(2)} m
-                    </span>
-                  )}
+                  <span className="font-mono text-xs font-bold text-slate-100">{b.name}</span>
+                  <span className="font-mono text-[10.5px] text-slate-500">
+                    ({b.x.toFixed(1)}, {b.y.toFixed(1)}, {b.z.toFixed(1)})
+                  </span>
                 </div>
 
-                <button
-                  onClick={() => onUpdateBeacon(b.id, { enabled: !b.enabled })}
-                  className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                    b.enabled
-                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                      : 'border-slate-700 bg-slate-900 text-slate-400'
-                  }`}
-                >
-                  <Power className="h-3 w-3" />
-                  <span>{b.enabled ? 'Aktif' : 'Kapalı'}</span>
-                </button>
-              </div>
-
-              {/* Koordinat Giris Kutulari (X, Y, Z) */}
-              <div className="mt-3 grid grid-cols-3 gap-2">
-                {[
-                  { key: 'x', label: 'X (m)', color: 'text-cyan-300' },
-                  { key: 'y', label: 'Y (m)', color: 'text-emerald-300' },
-                  { key: 'z', label: 'Z (m)', color: 'text-violet-300' }
-                ].map((axis) => (
-                  <label
-                    key={axis.key}
-                    className="rounded-xl border border-slate-800/90 bg-slate-950/80 px-2.5 py-1.5 focus-within:border-cyan-500/60"
+                {editMode ? (
+                  <button
+                    onClick={() => onUpdateBeacon(b.id, { enabled: !b.enabled })}
+                    className={`flex items-center gap-1 rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                      b.enabled
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-slate-700 bg-slate-900 text-slate-400'
+                    }`}
                   >
-                    <span className="block text-[9.5px] uppercase tracking-wider text-slate-500">
-                      {axis.label}
-                    </span>
-                    <input
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      max="50"
-                      disabled={!b.enabled}
-                      value={b[axis.key]}
-                      onChange={(e) => handleBeaconCoord(b.id, axis.key, e.target.value)}
-                      className={`mt-0.5 w-full bg-transparent font-mono text-sm font-bold outline-none ${axis.color} disabled:text-slate-600`}
-                    />
-                  </label>
-                ))}
+                    <Power className="h-3 w-3" />
+                    <span>{b.enabled ? 'Aktif' : 'Kapalı'}</span>
+                  </button>
+                ) : (
+                  <span className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${getRssiBadge(b.rssi, b.active)}`}>
+                    {b.active ? `${b.rssi.toFixed(1)} dBm` : 'Pasif'}
+                  </span>
+                )}
               </div>
 
-              {/* Pil Yuzdesi + Voltaj + Bar */}
-              <div className="mt-3 flex items-center gap-2.5 border-t border-slate-800/70 pt-2.5">
-                <BatIcon className={`h-4 w-4 shrink-0 ${batVis.text}`} />
-                <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-800/90">
+              {/* Duzenleme Modunda X/Y/Z Girisleri */}
+              {editMode && b.enabled && (
+                <div className="mt-2.5 grid grid-cols-3 gap-2">
+                  {[
+                    { key: 'x', label: 'X (m)', color: 'text-cyan-300' },
+                    { key: 'y', label: 'Y (m)', color: 'text-emerald-300' },
+                    { key: 'z', label: 'Z (m)', color: 'text-violet-300' }
+                  ].map((axis) => (
+                    <label
+                      key={axis.key}
+                      className="rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 focus-within:border-cyan-500/60"
+                    >
+                      <span className="block text-[9.5px] uppercase text-slate-500">{axis.label}</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="50"
+                        value={b[axis.key]}
+                        onChange={(e) => handleBeaconCoord(b.id, axis.key, e.target.value)}
+                        className={`w-full bg-transparent font-mono text-xs font-bold outline-none ${axis.color}`}
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
+
+              {/* Sinyal + Mesafe + Pil Cubugu (3. Fotodaki Temiz Gorunum) */}
+              <div className="mt-2.5 flex items-center gap-3">
+                <BatIcon className={`h-3.5 w-3.5 shrink-0 ${batVis.text}`} />
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800/90">
                   <div
                     className="h-full rounded-full transition-all duration-300"
                     style={{
@@ -237,11 +240,17 @@ export default function BeaconsBatteryPage({
                     }}
                   />
                 </div>
-                <span className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${batVis.badge}`}>
+                <span className={`rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${batVis.badge}`}>
                   {hasBat
                     ? `%${b.batteryPercent}${b.batteryVoltage != null ? ` · ${b.batteryVoltage.toFixed(2)}V` : ''}`
-                    : 'Pil verisi bekleniyor'}
+                    : 'Pil: —'}
                 </span>
+                {b.active && (
+                  <span className="flex items-center gap-1 font-mono text-[11px] text-slate-300">
+                    <Signal className="h-3 w-3 text-slate-500" />
+                    {b.distance?.toFixed(2)}m
+                  </span>
+                )}
               </div>
             </div>
           );

@@ -11,20 +11,66 @@ import {
   Bluetooth,
   Map as MapIcon,
   Radio,
+  Sliders,
   AlertTriangle,
-  X
+  BatteryWarning,
+  X,
+  Activity
 } from 'lucide-react';
 import CartesianMap from './components/CartesianMap.jsx';
-import TelemetryPanel from './components/TelemetryPanel.jsx';
-import { BrowserPositioningEngine } from './utils/blePositioning.js';
+import BeaconsBatteryPage from './components/BeaconsBatteryPage.jsx';
+import KalmanSettingsPage from './components/KalmanSettingsPage.jsx';
+import {
+  BrowserPositioningEngine,
+  KalmanFilter2D,
+  DEFAULT_ROOM,
+  DEFAULT_RF_CONFIG,
+  DEFAULT_BEACONS_CONFIG
+} from './utils/blePositioning.js';
 
-const DEFAULT_BEACONS = {
-  1: { id: 1, name: 'TUBITAK_B01', x: 0.0, y: 0.0, z: 1.0, rssi: null, distance: null, lastSeen: 0 },
-  2: { id: 2, name: 'TUBITAK_B02', x: 4.0, y: 3.0, z: 1.0, rssi: null, distance: null, lastSeen: 0 },
-  3: { id: 3, name: 'TUBITAK_B03', x: 0.0, y: 3.0, z: 1.0, rssi: null, distance: null, lastSeen: 0 }
+const STORAGE_KEYS = {
+  room: 'tubitak_ble_room_v2',
+  rf: 'tubitak_ble_rf_v2',
+  beacons: 'tubitak_ble_beacons_v2'
 };
 
+function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? { ...fallback, ...parsed } : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function loadBeaconsConfig() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.beacons);
+    if (!raw) return DEFAULT_BEACONS_CONFIG;
+    const parsed = JSON.parse(raw);
+    const merged = {};
+    for (const [idStr, def] of Object.entries(DEFAULT_BEACONS_CONFIG)) {
+      const saved = parsed?.[idStr];
+      merged[idStr] = saved ? { ...def, ...saved, id: Number(idStr) } : { ...def };
+    }
+    return merged;
+  } catch {
+    return DEFAULT_BEACONS_CONFIG;
+  }
+}
+
 export default function App() {
+  // 3 Ayri Sayfa: 'map' (Canli Harita) | 'beacons' (Beacon & Pil) | 'settings' (Kalman & Ayarlar)
+  const [activePage, setActivePage] = useState('map');
+
+  // Kalici Ayarlar (localStorage)
+  const [room, setRoom] = useState(() => loadJson(STORAGE_KEYS.room, DEFAULT_ROOM));
+  const [rfConfig, setRfConfig] = useState(() => loadJson(STORAGE_KEYS.rf, DEFAULT_RF_CONFIG));
+  const [beaconsConfig, setBeaconsConfig] = useState(() => loadBeaconsConfig());
+
+  // Baglanti ve Mod Durumlari
   const [wsConnected, setWsConnected] = useState(false);
   const [serialConnected, setSerialConnected] = useState(false);
   const [serialPortName, setSerialPortName] = useState(null);
@@ -32,21 +78,120 @@ export default function App() {
   const [bleHelpModal, setBleHelpModal] = useState(null);
   const [demoMode, setDemoMode] = useState(false);
 
+  // Harita Gorunum Secenekleri
   const [showCircles, setShowCircles] = useState(true);
   const [showMotionBlur, setShowMotionBlur] = useState(true);
+  const [showRawMarker, setShowRawMarker] = useState(true);
+  const [showUncertainty, setShowUncertainty] = useState(true);
   const [selectedBeaconId, setSelectedBeaconId] = useState(null);
-  const [mobileTab, setMobileTab] = useState('map');
 
-  const [beaconsMap, setBeaconsMap] = useState(DEFAULT_BEACONS);
-  const [receiver, setReceiver] = useState({ x: 1.33, y: 2.0, z: 1.0, activeCount: 0, valid: false });
+  // Canli Telemetri Verileri
+  const [liveTelemetry, setLiveTelemetry] = useState({});
+  const [receiver, setReceiver] = useState({
+    x: 2.0,
+    y: 1.5,
+    rawX: 2.0,
+    rawY: 1.5,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    uncertainty: 0.5,
+    z: 1.0,
+    activeCount: 0,
+    valid: false
+  });
   const [logs, setLogs] = useState([]);
+
+  // CSV Kayit Durumu
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordCount, setRecordCount] = useState(0);
+  const recordsRef = useRef([]);
+  const isRecordingRef = useRef(false);
 
   const webSerialPortRef = useRef(null);
   const bleScanRef = useRef(null);
   const bleListenerRef = useRef(null);
-  const bleEngineRef = useRef(new BrowserPositioningEngine(-76.0, 2.25));
+  const engineRef = useRef(new BrowserPositioningEngine(rfConfig, room, beaconsConfig));
+  const externalKalmanRef = useRef(new KalmanFilter2D(rfConfig.posKalmanQ, rfConfig.posKalmanR));
+  const rfConfigRef = useRef(rfConfig);
+  const roomRef = useRef(room);
 
-  // 1) WebSocket Koprusu (Sadece yerel ag / localhost'ta calisir; Netlify'da gereksiz hata vermez)
+  // Ayarlari localStorage ve motorlara senkronize et
+  useEffect(() => {
+    rfConfigRef.current = rfConfig;
+    roomRef.current = room;
+    localStorage.setItem(STORAGE_KEYS.room, JSON.stringify(room));
+    localStorage.setItem(STORAGE_KEYS.rf, JSON.stringify(rfConfig));
+    localStorage.setItem(STORAGE_KEYS.beacons, JSON.stringify(beaconsConfig));
+
+    engineRef.current.updateConfig(rfConfig, room, beaconsConfig);
+    externalKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
+  }, [room, rfConfig, beaconsConfig]);
+
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  const appendRecord = (recObj, beaconsSnapshot) => {
+    if (!isRecordingRef.current || !recObj?.valid) return;
+    const batSummary = Object.values(beaconsSnapshot || {})
+      .filter((b) => b.batteryPercent != null)
+      .map((b) => `B${String(b.id).padStart(2, '0')}:${b.batteryPercent}%`)
+      .join('|');
+
+    recordsRef.current.push({
+      ts: new Date().toISOString(),
+      rawX: (recObj.rawX ?? recObj.x).toFixed(3),
+      rawY: (recObj.rawY ?? recObj.y).toFixed(3),
+      kalmanX: recObj.x.toFixed(3),
+      kalmanY: recObj.y.toFixed(3),
+      vx: (recObj.vx ?? 0).toFixed(3),
+      vy: (recObj.vy ?? 0).toFixed(3),
+      speed: (recObj.speed ?? 0).toFixed(3),
+      uncertainty: (recObj.uncertainty ?? 0).toFixed(3),
+      activeCount: recObj.activeCount ?? 0,
+      batteries: batSummary
+    });
+    setRecordCount(recordsRef.current.length);
+  };
+
+  const handleExportCsv = () => {
+    if (recordsRef.current.length === 0) return;
+    const header = 'timestamp,raw_x,raw_y,kalman_x,kalman_y,vx,vy,speed_ms,uncertainty_m,active_beacons,batteries';
+    const rows = recordsRef.current.map((r) =>
+      [r.ts, r.rawX, r.rawY, r.kalmanX, r.kalmanY, r.vx, r.vy, r.speed, r.uncertainty, r.activeCount, `"${r.batteries}"`].join(',')
+    );
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tubitak_kalman_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Disaridan gelen ham konum (USB/WebSocket) uzerinde 2D Kalman uygula
+  const applyExternalPosition = (rawX, rawY, z, activeCount, valid, beaconsSnapshot) => {
+    const cfg = rfConfigRef.current;
+    const kf = externalKalmanRef.current.update(rawX, rawY, Date.now(), roomRef.current);
+    const nextRec = {
+      x: cfg.posKalmanEnabled ? kf.x : rawX,
+      y: cfg.posKalmanEnabled ? kf.y : rawY,
+      rawX,
+      rawY,
+      vx: kf.vx,
+      vy: kf.vy,
+      speed: kf.speed,
+      uncertainty: kf.uncertainty,
+      z: z ?? roomRef.current.fixedZ,
+      activeCount,
+      valid
+    };
+    setReceiver(nextRec);
+    appendRecord(nextRec, beaconsSnapshot);
+  };
+
+  // 1) WebSocket Koprusu (Yerel ag / PC USB alici)
   useEffect(() => {
     if (demoMode || phoneBleActive) return;
     const host = window.location.hostname;
@@ -75,9 +220,18 @@ export default function App() {
             const d = msg.data;
             setSerialConnected(Boolean(d.connected));
             setSerialPortName(d.port || null);
-            if (d.receiver) setReceiver(d.receiver);
             if (d.beacons && Object.keys(d.beacons).length > 0) {
-              setBeaconsMap((prev) => ({ ...prev, ...d.beacons }));
+              setLiveTelemetry((prev) => ({ ...prev, ...d.beacons }));
+            }
+            if (d.receiver && d.receiver.valid) {
+              applyExternalPosition(
+                d.receiver.x,
+                d.receiver.y,
+                d.receiver.z,
+                d.receiver.activeCount,
+                true,
+                d.beacons
+              );
             }
             if (Array.isArray(d.logs)) setLogs(d.logs);
           }
@@ -103,7 +257,7 @@ export default function App() {
     };
   }, [demoMode, phoneBleActive]);
 
-  // 2) Telefonun / Cihazin Kendi Bluetooth'u ile Dogrudan Konumlandirma (Web Bluetooth Scanning)
+  // 2) Telefonun / Cihazin Kendi Bluetooth'u ile Konumlandirma (Web Bluetooth Scanning)
   const stopPhoneBle = () => {
     try {
       if (bleScanRef.current && bleScanRef.current.active) {
@@ -128,21 +282,21 @@ export default function App() {
 
     if (!window.isSecureContext) {
       setBleHelpModal(
-        'Bluetooth taraması için sayfanın HTTPS üzerinden açılması gerekiyor. Lütfen https://192.168.0.6:5173 adresinden girin.'
+        'Bluetooth taraması için sayfanın HTTPS üzerinden (Netlify veya yerel HTTPS) açılması gerekiyor.'
       );
       return;
     }
 
     if (!navigator.bluetooth || typeof navigator.bluetooth.requestLEScan !== 'function') {
       setBleHelpModal(
-        'Tarayıcınızda "Web Bluetooth Scanning" özelliği kapalı. Android Chrome\'da adres çubuğuna chrome://flags/#enable-experimental-web-platform-features yazıp Enabled yapın ve Chrome\'u yeniden başlatın.'
+        'Tarayıcınızda "Web Bluetooth Scanning" kapalı. Android Chrome\'da chrome://flags/#enable-experimental-web-platform-features ayarını Enabled yapıp Chrome\'u yeniden başlatın.'
       );
       return;
     }
 
     try {
       setDemoMode(false);
-      bleEngineRef.current = new BrowserPositioningEngine(-76.0, 2.25);
+      engineRef.current = new BrowserPositioningEngine(rfConfig, room, beaconsConfig);
 
       const scan = await navigator.bluetooth.requestLEScan({
         acceptAllAdvertisements: true,
@@ -152,8 +306,8 @@ export default function App() {
 
       const onAdv = (event) => {
         let foundId = 0;
+        let battery = null;
 
-        // 1) Manufacturer Data kontrolu (0xFFFF -> 'T','B',ID,TxPwr)
         if (event.manufacturerData && event.manufacturerData.has(0xffff)) {
           const dv = event.manufacturerData.get(0xffff);
           if (dv && dv.byteLength >= 3) {
@@ -161,11 +315,16 @@ export default function App() {
             const c1 = String.fromCharCode(dv.getUint8(1));
             if (c0 === 'T' && c1 === 'B') {
               foundId = dv.getUint8(2);
+              if (dv.byteLength >= 6) {
+                battery = {
+                  percent: dv.getUint8(4),
+                  voltage: dv.getUint8(5) / 50.0
+                };
+              }
             }
           }
         }
 
-        // 2) Cihaz adi kontrolu ("TUBITAK_B01" .. "TUBITAK_B10")
         const devName = event.name || event.device?.name || '';
         if (foundId === 0 && devName.startsWith('TUBITAK_B')) {
           const parsed = parseInt(devName.slice(9), 10);
@@ -173,21 +332,27 @@ export default function App() {
         }
 
         if (foundId >= 1 && foundId <= 10 && typeof event.rssi === 'number') {
-          const res = bleEngineRef.current.ingestReading(foundId, event.rssi);
+          const res = engineRef.current.ingestReading(foundId, event.rssi, battery);
           if (res) {
-            setBeaconsMap((prev) => ({ ...prev, ...res.beacons }));
+            setLiveTelemetry(res.beacons);
             setReceiver(res.receiver);
+            appendRecord(res.receiver, res.beacons);
+
             const b = res.beacons[foundId];
             if (b) {
+              const batTxt =
+                b.batteryPercent != null
+                  ? ` | Pil: %${b.batteryPercent} (${b.batteryVoltage?.toFixed(2) ?? '?'}V)`
+                  : '';
               setLogs((prev) => [
                 ...prev.slice(-30),
                 {
                   ts: Date.now(),
-                  text: `[TEL-BLE] ${b.name} | RSSI: ${b.rssi.toFixed(1)} dBm | Mesafe: ${b.distance.toFixed(2)} m`
+                  text: `[TEL-BLE] ${b.name} | RSSI: ${b.rssi?.toFixed(1)} dBm | Mesafe: ${b.distance?.toFixed(2)} m${batTxt}`
                 },
                 {
                   ts: Date.now(),
-                  text: `KONUM -> X: ${res.receiver.x.toFixed(2)} m | Y: ${res.receiver.y.toFixed(2)} m | Z: 1.00 m  [Verici: ${res.receiver.activeCount}]`
+                  text: `KONUM -> X: ${res.receiver.x.toFixed(2)} m | Y: ${res.receiver.y.toFixed(2)} m | Ham:(${res.receiver.rawX.toFixed(2)}, ${res.receiver.rawY.toFixed(2)}) [Verici: ${res.receiver.activeCount}]`
                 }
               ]);
             }
@@ -200,7 +365,7 @@ export default function App() {
       setPhoneBleActive(true);
       setLogs((prev) => [
         ...prev.slice(-30),
-        { ts: Date.now(), text: '[TEL-BLE] Cihaz Bluetooth taramasi baslatildi. TUBITAK_Bxx araniyor...' }
+        { ts: Date.now(), text: '[TEL-BLE] Cihaz Bluetooth taraması başlatıldı. TUBITAK_Bxx aranıyor...' }
       ]);
     } catch (err) {
       setBleHelpModal(
@@ -209,45 +374,60 @@ export default function App() {
     }
   };
 
-  useEffect(() => {
-    return () => stopPhoneBle();
-  }, []);
+  useEffect(() => () => stopPhoneBle(), []);
 
-  // 3) Demo / Simulasyon Modu
+  // 3) Demo / Simulasyon Modu (Gercek 2D Kalman filtresi + gurultulu ham olcum gosterimi!)
   useEffect(() => {
     if (!demoMode) return;
     let t = 0;
+    const demoEngine = new BrowserPositioningEngine(rfConfigRef.current, roomRef.current, beaconsConfig);
 
     const timer = setInterval(() => {
-      t += 0.35;
-      const rx = 2.0 + 1.45 * Math.sin(t * 0.7);
-      const ry = 1.5 + 1.05 * Math.sin(t * 1.1 + 0.6);
+      t += 0.28;
+      const curRoom = roomRef.current;
+      demoEngine.updateConfig(rfConfigRef.current, curRoom, beaconsConfig);
+
+      const trueX = curRoom.maxX * (0.5 + 0.34 * Math.sin(t * 0.65));
+      const trueY = curRoom.maxY * (0.5 + 0.34 * Math.sin(t * 1.05 + 0.5));
       const now = Date.now();
 
-      const simBeacons = {};
-      const newLogs = [];
-      Object.values(DEFAULT_BEACONS).forEach((b) => {
-        const d = Math.max(0.25, Math.hypot(rx - b.x, ry - b.y) + (Math.random() - 0.5) * 0.12);
-        const rssi = -81.0 - 10 * 2.25 * Math.log10(d);
-        simBeacons[b.id] = { ...b, distance: d, rssi, lastSeen: now };
-        newLogs.push({
-          ts: now,
-          text: `${b.name} | RSSI: ${rssi.toFixed(1)} dBm | Mesafe: ${d.toFixed(2)} m | Konum:(${b.x.toFixed(1)}, ${b.y.toFixed(1)}, 1.0)`
-        });
+      const simBat = {
+        1: { percent: 86, voltage: 4.02 },
+        2: { percent: 64, voltage: 3.79 },
+        3: { percent: 39, voltage: 3.56 },
+        4: { percent: 16, voltage: 3.38 },
+        5: { percent: 36, voltage: 3.54 },
+        6: { percent: 34, voltage: 3.54 }
+      };
+
+      let lastRes = null;
+      const enabledBeacons = Object.values(beaconsConfig).filter((b) => b.enabled);
+      enabledBeacons.forEach((b) => {
+        const dTrue = Math.max(0.25, Math.hypot(trueX - b.x, trueY - b.y));
+        // Gercekci multipath RSSI gurultusu (+/- 3.5 dBm) -> Kalman etkisini net gosterir
+        const noisyRssi =
+          rfConfigRef.current.txPower1m -
+          10 * rfConfigRef.current.pathLossN * Math.log10(dTrue) +
+          (Math.random() - 0.5) * 7.0;
+        lastRes = demoEngine.ingestReading(b.id, noisyRssi, simBat[b.id] || { percent: 72, voltage: 3.88 });
       });
 
-      newLogs.push({
-        ts: now,
-        text: `KONUM -> X: ${rx.toFixed(2)} m | Y: ${ry.toFixed(2)} m | Z: 1.00 m  [Verici: 3]`
-      });
-
-      setBeaconsMap(simBeacons);
-      setReceiver({ x: rx, y: ry, z: 1.0, activeCount: 3, valid: true });
-      setLogs((prev) => [...prev.slice(-24), ...newLogs]);
-    }, 650);
+      if (lastRes) {
+        setLiveTelemetry(lastRes.beacons);
+        setReceiver(lastRes.receiver);
+        appendRecord(lastRes.receiver, lastRes.beacons);
+        setLogs((prev) => [
+          ...prev.slice(-26),
+          {
+            ts: now,
+            text: `KONUM -> Kalman:(${lastRes.receiver.x.toFixed(2)}, ${lastRes.receiver.y.toFixed(2)}) | Ham:(${lastRes.receiver.rawX.toFixed(2)}, ${lastRes.receiver.rawY.toFixed(2)}) [Verici: ${lastRes.receiver.activeCount}]`
+          }
+        ]);
+      }
+    }, 450);
 
     return () => clearInterval(timer);
-  }, [demoMode]);
+  }, [demoMode, beaconsConfig]);
 
   // 4) Web Serial API (PC'den dogrudan USB)
   const connectWebSerial = async () => {
@@ -282,36 +462,21 @@ export default function App() {
           setLogs((prev) => [...prev.slice(-35), { ts: now, text: line }]);
 
           const bm = line.match(
-            /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i
+            /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?/i
           );
           if (bm) {
             const id = parseInt(bm[1], 10);
-            setBeaconsMap((prev) => ({
-              ...prev,
-              [id]: {
-                id,
-                name: `TUBITAK_B${String(id).padStart(2, '0')}`,
-                rssi: parseFloat(bm[2]),
-                distance: parseFloat(bm[3]),
-                x: parseFloat(bm[4]),
-                y: parseFloat(bm[5]),
-                z: parseFloat(bm[6]),
-                lastSeen: now
-              }
-            }));
-          }
-
-          const pm = line.match(
-            /KONUM.*?->\s*X:\s*([-\d.]+)\s*m\s*\|\s*Y:\s*([-\d.]+)\s*m\s*\|\s*Z:\s*([-\d.]+)\s*m.*?\[Verici:\s*(\d+)/i
-          );
-          if (pm) {
-            setReceiver({
-              x: parseFloat(pm[1]),
-              y: parseFloat(pm[2]),
-              z: parseFloat(pm[3]),
-              activeCount: parseInt(pm[4], 10),
-              valid: true
-            });
+            const hasBattery = bm[7] !== undefined && bm[8] !== undefined;
+            const rssi = parseFloat(bm[2]);
+            const bat = hasBattery
+              ? { percent: parseInt(bm[7], 10), voltage: parseFloat(bm[8]) }
+              : null;
+            const res = engineRef.current.ingestReading(id, rssi, bat);
+            if (res) {
+              setLiveTelemetry(res.beacons);
+              setReceiver(res.receiver);
+              appendRecord(res.receiver, res.beacons);
+            }
           }
         }
       }
@@ -320,17 +485,58 @@ export default function App() {
     }
   };
 
-  const beaconsList = useMemo(() => {
+  // Tum B01..B10 listesi (kullanici koordinatlari + canli RSSI/pil verisi birlesik)
+  const allBeaconsList = useMemo(() => {
     const now = Date.now();
-    return Object.values(beaconsMap)
+    return Object.values(beaconsConfig)
       .sort((a, b) => a.id - b.id)
-      .map((b) => ({
-        ...b,
-        active: b.lastSeen > 0 && now - b.lastSeen < 8000
-      }));
-  }, [beaconsMap, receiver]);
+      .map((cfg) => {
+        const live = liveTelemetry[cfg.id] || {};
+        const lastSeen = live.lastSeen || 0;
+        return {
+          ...cfg,
+          rssi: live.rssi ?? null,
+          distance: live.distance ?? null,
+          batteryPercent: live.batteryPercent ?? null,
+          batteryVoltage: live.batteryVoltage ?? null,
+          lastSeen,
+          active: cfg.enabled && lastSeen > 0 && now - lastSeen < 8500
+        };
+      });
+  }, [beaconsConfig, liveTelemetry, receiver]);
 
-  const activeBeaconCount = beaconsList.filter((b) => b.active).length;
+  const mapBeaconsList = useMemo(
+    () => allBeaconsList.filter((b) => b.enabled),
+    [allBeaconsList]
+  );
+
+  const activeBeaconCount = mapBeaconsList.filter((b) => b.active).length;
+
+  const lowBatteryList = useMemo(
+    () =>
+      mapBeaconsList.filter(
+        (b) => b.batteryPercent !== null && b.batteryPercent !== undefined && b.batteryPercent <= 20
+      ),
+    [mapBeaconsList]
+  );
+
+  const handleUpdateBeacon = (id, patch) => {
+    setBeaconsConfig((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], ...patch }
+    }));
+  };
+
+  const handleResetDefaults = () => {
+    setRoom(DEFAULT_ROOM);
+    setBeaconsConfig(DEFAULT_BEACONS_CONFIG);
+  };
+
+  const navItems = [
+    { id: 'map', label: 'Canlı Harita', icon: MapIcon },
+    { id: 'beacons', label: 'Beacon & Pil', icon: Radio, badge: `${activeBeaconCount}/${mapBeaconsList.length}` },
+    { id: 'settings', label: 'Kalman & Ayar', icon: Sliders }
+  ];
 
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-[#060913] text-slate-100">
@@ -346,10 +552,37 @@ export default function App() {
                 TÜBİTAK BLE
               </h1>
               <p className="text-[10.5px] sm:text-[11px] text-slate-400 whitespace-nowrap">
-                İç Mekan Konumlandırma
+                2D Kalman Konumlandırma
               </p>
             </div>
           </div>
+
+          {/* MASAUSTU 3 SAYFA SEKMELERI */}
+          <nav className="hidden md:flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900/70 p-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activePage === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActivePage(item.id)}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    isActive
+                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{item.label}</span>
+                  {item.badge && (
+                    <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
 
           <div className="flex shrink-0 items-center gap-2">
             <span
@@ -362,7 +595,7 @@ export default function App() {
                       ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                       : wsConnected
                         ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                        : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                        : 'border-slate-700 bg-slate-900 text-slate-300'
               }`}
             >
               {phoneBleActive ? (
@@ -380,7 +613,7 @@ export default function App() {
                     ? serialPortName
                     : wsConnected
                       ? 'Bekliyor'
-                      : 'BLE Hazır'}
+                      : 'Hazır'}
             </span>
 
             <button
@@ -401,9 +634,32 @@ export default function App() {
         </div>
       </header>
 
-      {/* BLUETOOTH BILGI / KURULUM UYARI KUTUSU */}
+      {/* DUSUK PIL UYARI BANDI */}
+      {lowBatteryList.length > 0 && (
+        <div className="shrink-0 border-b border-rose-500/35 bg-rose-950/60 px-3 py-1.5 text-xs text-rose-200">
+          <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BatteryWarning className="h-4 w-4 shrink-0 text-rose-400" />
+              <span>
+                <strong>Düşük Pil Uyarısı:</strong>{' '}
+                {lowBatteryList.map((b) => `${b.name} (%${b.batteryPercent})`).join(', ')}
+              </span>
+            </div>
+            {activePage !== 'beacons' && (
+              <button
+                onClick={() => setActivePage('beacons')}
+                className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30"
+              >
+                Pilleri Gör
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* BLUETOOTH BILGI / UYARI KUTUSU */}
       {bleHelpModal && (
-        <div className="shrink-0 border-b border-amber-500/30 bg-amber-950/50 px-3 py-2.5 text-xs text-amber-200">
+        <div className="shrink-0 border-b border-amber-500/30 bg-amber-950/50 px-3 py-2 text-xs text-amber-200">
           <div className="mx-auto flex max-w-[1600px] items-start justify-between gap-2">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -416,147 +672,182 @@ export default function App() {
         </div>
       )}
 
-      {/* ANA ICERIK */}
-      <main className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col lg:grid lg:grid-cols-12 gap-3 p-2.5 sm:p-4">
-        {/* HARITA SEKMESI */}
-        <section
-          className={`${
-            mobileTab === 'map' ? 'flex' : 'hidden'
-          } lg:flex lg:col-span-8 xl:col-span-9 flex-1 min-h-0 flex-col gap-2.5`}
-        >
-          {/* Acik Etiketli Harita Kontrol Seridi */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {/* TELEFONU KONUM CIHAZI YAP BUTONU */}
-              <button
-                onClick={togglePhoneBle}
-                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                  phoneBleActive
-                    ? 'border-blue-400/60 bg-blue-500/20 text-blue-200 shadow-[0_0_12px_rgba(59,130,246,0.25)]'
-                    : 'border-blue-500/35 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20'
-                }`}
-              >
-                <Bluetooth className="h-3.5 w-3.5" />
-                <span>{phoneBleActive ? 'BLE Durdur' : 'Cihaz BLE Tara'}</span>
-              </button>
+      {/* ANA ICERIK — 3 AYRI SAYFA */}
+      <main className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col p-2.5 sm:p-4">
+        {/* SAYFA 1: CANLI HARITA (SADECE KONUM TAKIBI) */}
+        {activePage === 'map' && (
+          <section className="flex flex-1 min-h-0 flex-col gap-2.5">
+            {/* Harita Kontrol Seridi */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  onClick={togglePhoneBle}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    phoneBleActive
+                      ? 'border-blue-400/60 bg-blue-500/20 text-blue-200 shadow-[0_0_12px_rgba(59,130,246,0.25)]'
+                      : 'border-blue-500/35 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20'
+                  }`}
+                >
+                  <Bluetooth className="h-3.5 w-3.5" />
+                  <span>{phoneBleActive ? 'BLE Durdur' : 'Cihaz BLE Tara'}</span>
+                </button>
 
-              <button
-                onClick={() => setShowCircles((v) => !v)}
-                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                  showCircles
-                    ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
-                    : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <CircleDot className="h-3.5 w-3.5" />
-                <span>Çemberler</span>
-              </button>
+                <button
+                  onClick={() => setRfConfig((prev) => ({ ...prev, posKalmanEnabled: !prev.posKalmanEnabled }))}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    rfConfig.posKalmanEnabled
+                      ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-400'
+                  }`}
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>2D Kalman {rfConfig.posKalmanEnabled ? 'Açık' : 'Kapalı'}</span>
+                </button>
 
-              <button
-                onClick={() => setShowMotionBlur((v) => !v)}
-                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                  showMotionBlur
-                    ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
-                    : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>İz Efekti</span>
-              </button>
+                <button
+                  onClick={() => setShowCircles((v) => !v)}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    showCircles
+                      ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <CircleDot className="h-3.5 w-3.5" />
+                  <span>Çemberler</span>
+                </button>
+
+                <button
+                  onClick={() => setShowMotionBlur((v) => !v)}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    showMotionBlur
+                      ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>İz</span>
+                </button>
+              </div>
+
+              {!serialConnected && !demoMode && !phoneBleActive && (
+                <button
+                  onClick={connectWebSerial}
+                  className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500/40 transition"
+                >
+                  <Usb className="h-3.5 w-3.5" />
+                  <span>USB Alıcı</span>
+                </button>
+              )}
             </div>
 
-            {!serialConnected && !demoMode && !phoneBleActive && (
-              <button
-                onClick={connectWebSerial}
-                className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500/40 transition"
-              >
-                <Usb className="h-3.5 w-3.5" />
-                <span>USB Alıcı</span>
-              </button>
-            )}
-          </div>
+            {/* Tam Ekran Kartezyen Harita */}
+            <div className="flex-1 min-h-0">
+              <CartesianMap
+                beacons={mapBeaconsList}
+                receiver={receiver}
+                room={room}
+                showCircles={showCircles}
+                showMotionBlur={showMotionBlur}
+                showRawMarker={showRawMarker}
+                showUncertainty={showUncertainty}
+                selectedBeaconId={selectedBeaconId}
+                onSelectBeacon={setSelectedBeaconId}
+              />
+            </div>
 
-          {/* Harita */}
-          <div className="flex-1 min-h-0">
-            <CartesianMap
-              beacons={beaconsList}
-              receiver={receiver}
-              showCircles={showCircles}
-              showMotionBlur={showMotionBlur}
-              selectedBeaconId={selectedBeaconId}
-              onSelectBeacon={setSelectedBeaconId}
-            />
-          </div>
-
-          {/* MOBIL CANLI KOORDINAT OZET SERIDI */}
-          <div className="grid shrink-0 grid-cols-3 gap-2 lg:hidden">
-            <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2.5 py-2 text-center">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">X</div>
-              <div className="font-mono text-base font-bold text-cyan-300">
-                {receiver.x.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
+            {/* CANLI KONUM & HIZ OZET SERIDI */}
+            <div className="grid shrink-0 grid-cols-4 gap-2">
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">X</div>
+                <div className="font-mono text-sm sm:text-base font-bold text-cyan-300">
+                  {receiver.x.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Y</div>
+                <div className="font-mono text-sm sm:text-base font-bold text-emerald-300">
+                  {receiver.y.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Hız</div>
+                <div className="font-mono text-sm sm:text-base font-bold text-amber-300">
+                  {(receiver.speed ?? 0).toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m/s</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Aktif</div>
+                <div className="font-mono text-sm sm:text-base font-bold text-violet-300">
+                  {activeBeaconCount}<span className="text-xs text-slate-500">/{mapBeaconsList.length}</span>
+                </div>
               </div>
             </div>
-            <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2.5 py-2 text-center">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">Y</div>
-              <div className="font-mono text-base font-bold text-emerald-300">
-                {receiver.y.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2.5 py-2 text-center">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">Z / Aktif</div>
-              <div className="font-mono text-base font-bold text-violet-300">
-                {receiver.z.toFixed(1)}<span className="mx-1 text-[10px] text-slate-600">|</span>
-                <span className="text-xs text-emerald-400">{activeBeaconCount}B</span>
-              </div>
-            </div>
-          </div>
-        </section>
+          </section>
+        )}
 
-        {/* TELEMETRI & BEACONLAR SEKMESI */}
-        <aside
-          className={`${
-            mobileTab === 'telemetry' ? 'flex' : 'hidden'
-          } lg:flex lg:col-span-4 xl:col-span-3 flex-1 min-h-0 flex-col`}
-        >
-          <TelemetryPanel
-            beacons={beaconsList}
-            receiver={receiver}
-            logs={logs}
-            selectedBeaconId={selectedBeaconId}
-            onSelectBeacon={setSelectedBeaconId}
+        {/* SAYFA 2: BEACON KONUM GIRISI & PIL YUZDELERI */}
+        {activePage === 'beacons' && (
+          <BeaconsBatteryPage
+            room={room}
+            onChangeRoom={setRoom}
+            beacons={allBeaconsList}
+            onUpdateBeacon={handleUpdateBeacon}
+            onResetDefaults={handleResetDefaults}
           />
-        </aside>
+        )}
+
+        {/* SAYFA 3: 2D KALMAN, RF KALIBRASYON & CSV KAYIT */}
+        {activePage === 'settings' && (
+          <KalmanSettingsPage
+            rfConfig={rfConfig}
+            onChangeRfConfig={(patch) => setRfConfig((prev) => ({ ...prev, ...patch }))}
+            onResetRfConfig={() => setRfConfig(DEFAULT_RF_CONFIG)}
+            showRawMarker={showRawMarker}
+            onToggleRawMarker={() => setShowRawMarker((v) => !v)}
+            showUncertainty={showUncertainty}
+            onToggleUncertainty={() => setShowUncertainty((v) => !v)}
+            receiver={receiver}
+            isRecording={isRecording}
+            recordCount={recordCount}
+            onToggleRecord={() => setIsRecording((v) => !v)}
+            onExportCsv={handleExportCsv}
+            onClearRecords={() => {
+              recordsRef.current = [];
+              setRecordCount(0);
+            }}
+            logs={logs}
+          />
+        )}
       </main>
 
-      {/* MOBIL ALT NAVIGASYON CUBUGU */}
-      <nav className="shrink-0 border-t border-slate-800/90 bg-[#070b16]/95 px-3 py-2 backdrop-blur-xl lg:hidden">
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            onClick={() => setMobileTab('map')}
-            className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition ${
-              mobileTab === 'map'
-                ? 'border border-cyan-500/40 bg-cyan-500/15 text-cyan-300 shadow-[0_0_16px_rgba(6,182,212,0.14)]'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <MapIcon className="h-4 w-4" />
-            <span>Canlı Harita</span>
-          </button>
-
-          <button
-            onClick={() => setMobileTab('telemetry')}
-            className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition ${
-              mobileTab === 'telemetry'
-                ? 'border border-cyan-500/40 bg-cyan-500/15 text-cyan-300 shadow-[0_0_16px_rgba(6,182,212,0.14)]'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Radio className="h-4 w-4" />
-            <span>Beaconlar</span>
-            <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
-              {activeBeaconCount}/{beaconsList.length}
-            </span>
-          </button>
+      {/* MOBIL ALT NAVIGASYON CUBUGU (3 AYRI SAYFA) */}
+      <nav className="shrink-0 border-t border-slate-800/90 bg-[#070b16]/95 px-2.5 py-2 backdrop-blur-xl md:hidden">
+        <div className="grid grid-cols-3 gap-1.5">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activePage === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActivePage(item.id)}
+                className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 text-[11px] font-semibold transition ${
+                  isActive
+                    ? 'border border-cyan-500/40 bg-cyan-500/15 text-cyan-300 shadow-[0_0_16px_rgba(6,182,212,0.14)]'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-1">
+                  <Icon className="h-4 w-4" />
+                  {item.badge && (
+                    <span className="rounded-full bg-slate-800 px-1.5 py-0.2 font-mono text-[9.5px] text-emerald-400">
+                      {item.badge}
+                    </span>
+                  )}
+                </div>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
       </nav>
     </div>

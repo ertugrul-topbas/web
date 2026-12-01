@@ -1,5 +1,49 @@
 import React, { useState } from 'react';
-import { Radio, Crosshair, Terminal, ChevronDown, ChevronUp, Signal } from 'lucide-react';
+import {
+  Radio,
+  Crosshair,
+  Terminal,
+  ChevronDown,
+  ChevronUp,
+  Signal,
+  BatteryFull,
+  BatteryMedium,
+  BatteryLow,
+  BatteryWarning
+} from 'lucide-react';
+
+function getBatteryVisual(pct) {
+  if (pct === null || pct === undefined) {
+    return {
+      text: 'text-slate-500',
+      bar: '#475569',
+      badge: 'border-slate-800 bg-slate-900/60 text-slate-500',
+      Icon: BatteryLow
+    };
+  }
+  if (pct >= 60) {
+    return {
+      text: 'text-emerald-300',
+      bar: 'linear-gradient(90deg, #10b981, #34d399)',
+      badge: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+      Icon: BatteryFull
+    };
+  }
+  if (pct >= 25) {
+    return {
+      text: 'text-amber-300',
+      bar: 'linear-gradient(90deg, #f59e0b, #fbbf24)',
+      badge: 'border-amber-500/35 bg-amber-500/10 text-amber-300',
+      Icon: BatteryMedium
+    };
+  }
+  return {
+    text: 'text-rose-300',
+    bar: 'linear-gradient(90deg, #e11d48, #fb7185)',
+    badge: 'border-rose-500/45 bg-rose-500/15 text-rose-300',
+    Icon: BatteryWarning
+  };
+}
 
 function rssiToPercent(rssi) {
   if (rssi === null || rssi === undefined) return 0;
@@ -128,6 +172,32 @@ export default function TelemetryPanel({
                     {b.active ? `${b.distance.toFixed(2)} m` : '—'}
                   </div>
                 </div>
+
+                {/* Pil Durumu (% + Voltaj) */}
+                {(() => {
+                  const hasBat = b.batteryPercent !== null && b.batteryPercent !== undefined;
+                  const batVis = getBatteryVisual(hasBat ? b.batteryPercent : null);
+                  const BatIcon = batVis.Icon;
+                  return (
+                    <div className="mt-2 flex items-center gap-2.5 pt-2 border-t border-slate-800/70">
+                      <BatIcon className={`h-3.5 w-3.5 shrink-0 ${batVis.text}`} />
+                      <div className="flex-1 h-1.5 overflow-hidden rounded-full bg-slate-800/90">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${hasBat ? Math.max(4, b.batteryPercent) : 0}%`,
+                            background: batVis.bar
+                          }}
+                        />
+                      </div>
+                      <span className={`rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${batVis.badge}`}>
+                        {hasBat
+                          ? `%${b.batteryPercent}${b.batteryVoltage != null ? ` · ${b.batteryVoltage.toFixed(2)}V` : ''}`
+                          : 'Pil: —'}
+                      </span>
+                    </div>
+                  );
+                })()}
               </button>
             );
           })}

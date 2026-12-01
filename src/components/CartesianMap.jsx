@@ -11,20 +11,23 @@ function getSignalColor(rssi) {
 export default function CartesianMap({
   beacons,
   receiver,
+  room = { maxX: 4.0, maxY: 3.0 },
   showCircles,
   showMotionBlur,
+  showRawMarker = true,
+  showUncertainty = true,
   selectedBeaconId,
   onSelectBeacon
 }) {
   const bounds = useMemo(() => {
-    let maxX = 4.0;
-    let maxY = 3.0;
+    let maxX = Math.max(1.0, Number(room?.maxX) || 4.0);
+    let maxY = Math.max(1.0, Number(room?.maxY) || 3.0);
     beacons.forEach((b) => {
       if (b.x > maxX) maxX = Math.ceil(b.x);
       if (b.y > maxY) maxY = Math.ceil(b.y);
     });
     return { minX: 0, maxX, minY: 0, maxY };
-  }, [beacons]);
+  }, [beacons, room]);
 
   const vbWidth = 560;
   const vbHeight = 450;
@@ -117,12 +120,14 @@ export default function CartesianMap({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
+  const xStep = bounds.maxX > 10 ? 1.0 : 0.5;
   const xTicks = [];
-  for (let x = 0; x <= bounds.maxX + 0.001; x += 0.5) {
+  for (let x = 0; x <= bounds.maxX + 0.001; x += xStep) {
     xTicks.push(Number(x.toFixed(2)));
   }
+  const yStep = bounds.maxY > 10 ? 1.0 : 0.5;
   const yTicks = [];
-  for (let y = 0; y <= bounds.maxY + 0.001; y += 0.5) {
+  for (let y = 0; y <= bounds.maxY + 0.001; y += yStep) {
     yTicks.push(Number(y.toFixed(2)));
   }
 
@@ -418,22 +423,38 @@ export default function CartesianMap({
                 <circle r="3" fill={color} />
                 <path d="M -5 -1.5 A 5 5 0 0 1 5 -1.5" fill="none" stroke={color} strokeWidth="1.3" strokeLinecap="round" />
 
-                <g transform={`translate(${labelOffsetX}, ${labelOffsetY})`}>
-                  <rect
-                    x="-26"
-                    y="-10"
-                    width="52"
-                    height="20"
-                    rx="6"
-                    fill="rgba(8, 13, 26, 0.92)"
-                    stroke={color}
-                    strokeOpacity="0.65"
-                    strokeWidth="1.1"
-                  />
-                  <text y="4" textAnchor="middle" className="fill-slate-100 font-mono text-[12px] font-bold">
-                    B{String(b.id).padStart(2, '0')}
-                  </text>
-                </g>
+                {(() => {
+                  const hasBat = b.batteryPercent !== null && b.batteryPercent !== undefined;
+                  const batColor = !hasBat
+                    ? '#94a3b8'
+                    : b.batteryPercent >= 60
+                      ? '#34d399'
+                      : b.batteryPercent >= 25
+                        ? '#fbbf24'
+                        : '#fb7185';
+                  const pillW = hasBat ? 82 : 52;
+                  return (
+                    <g transform={`translate(${labelOffsetX}, ${labelOffsetY})`}>
+                      <rect
+                        x={-pillW / 2}
+                        y="-10"
+                        width={pillW}
+                        height="20"
+                        rx="6"
+                        fill="rgba(8, 13, 26, 0.92)"
+                        stroke={color}
+                        strokeOpacity="0.65"
+                        strokeWidth="1.1"
+                      />
+                      <text y="4" textAnchor="middle" className="font-mono text-[11.5px] font-bold">
+                        <tspan className="fill-slate-100">B{String(b.id).padStart(2, '0')}</tspan>
+                        {hasBat && (
+                          <tspan fill={batColor}>{` %${b.batteryPercent}`}</tspan>
+                        )}
+                      </text>
+                    </g>
+                  );
+                })()}
               </g>
             );
           })}
@@ -479,8 +500,42 @@ export default function CartesianMap({
             </g>
           )}
 
-          {/* Net Alici Sembolu (Keskin & Net) */}
+          {/* Ham (Filtresiz) Konum Isaretcisi (Kalman karsilastirmasi) */}
+          {showRawMarker && receiver.valid && receiver.rawX != null && receiver.rawY != null && (
+            <g>
+              <line
+                x1={toSvgX(receiver.rawX)}
+                y1={toSvgY(receiver.rawY)}
+                x2={rx}
+                y2={ry}
+                stroke="#f59e0b"
+                strokeOpacity="0.45"
+                strokeWidth="1.2"
+                strokeDasharray="3 3"
+              />
+              <circle
+                cx={toSvgX(receiver.rawX)}
+                cy={toSvgY(receiver.rawY)}
+                r="4.5"
+                fill="rgba(245, 158, 11, 0.25)"
+                stroke="#fbbf24"
+                strokeWidth="1.5"
+              />
+            </g>
+          )}
+
+          {/* Net Alici Sembolu (2D Kalman Konumu + 1-sigma Belirsizlik Cemberi) */}
           <g transform={`translate(${rx}, ${ry})`}>
+            {showUncertainty && receiver.valid && receiver.uncertainty > 0 && (
+              <circle
+                r={Math.min(receiver.uncertainty * scale, 95)}
+                fill="rgba(34, 211, 238, 0.07)"
+                stroke="#22d3ee"
+                strokeOpacity="0.35"
+                strokeWidth="1.1"
+                strokeDasharray="4 4"
+              />
+            )}
             <circle r="15" fill="rgba(6, 182, 212, 0.14)" stroke="#22d3ee" strokeWidth="1.8" />
             <line x1="-20" y1="0" x2="-11" y2="0" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
             <line x1="11" y1="0" x2="20" y2="0" stroke="#67e8f9" strokeWidth="2" strokeLinecap="round" />
@@ -523,8 +578,14 @@ export default function CartesianMap({
           </span>
           <span className="flex items-center gap-1.5">
             <span className="inline-block h-2.5 w-2.5 rounded-full border border-white bg-cyan-400 shadow-[0_0_6px_#22d3ee]" />
-            <span>Alıcı</span>
+            <span>Kalman</span>
           </span>
+          {showRawMarker && (
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-full border border-amber-400 bg-amber-400/30" />
+              <span>Ham</span>
+            </span>
+          )}
         </div>
         <span className="font-mono text-[10.5px] text-slate-500">
           {bounds.maxX.toFixed(1)}m × {bounds.maxY.toFixed(1)}m

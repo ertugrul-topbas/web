@@ -37,8 +37,8 @@ function pushLog(line) {
   if (state.logs.length > 40) state.logs.shift();
 }
 
-// alici.ino ciktisini ayristirir:
-//   TUBITAK_B01 | RSSI:  -86.9 dBm | Mesafe: 1.82 m | Konum:(0.0, 0.0, 1.0)
+// alici.ino / alici_esp32u.ino ciktisini ayristirir:
+//   TUBITAK_B01 | RSSI:  -86.9 dBm | Mesafe: 1.82 m | Konum:(0.0, 0.0, 1.0) | Pil: %39 (3.56V)
 //   KONUM -> X: 0.53 m | Y: 1.94 m | Z: 1.00 m  [Verici: 3]
 function parseLine(rawLine) {
   const line = rawLine.trim();
@@ -46,10 +46,12 @@ function parseLine(rawLine) {
   pushLog(line);
 
   const beaconMatch = line.match(
-    /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/i
+    /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?/i
   );
   if (beaconMatch) {
     const id = parseInt(beaconMatch[1], 10);
+    const prev = state.beacons[id] || {};
+    const hasBattery = beaconMatch[7] !== undefined && beaconMatch[8] !== undefined;
     state.beacons[id] = {
       id,
       name: `TUBITAK_B${String(id).padStart(2, '0')}`,
@@ -58,6 +60,8 @@ function parseLine(rawLine) {
       x: parseFloat(beaconMatch[4]),
       y: parseFloat(beaconMatch[5]),
       z: parseFloat(beaconMatch[6]),
+      batteryPercent: hasBattery ? parseInt(beaconMatch[7], 10) : (prev.batteryPercent ?? null),
+      batteryVoltage: hasBattery ? parseFloat(beaconMatch[8]) : (prev.batteryVoltage ?? null),
       lastSeen: Date.now()
     };
     state.lastUpdate = Date.now();

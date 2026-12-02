@@ -697,10 +697,10 @@ export default function App() {
       )}
 
       {/* ANA ICERIK — 3 AYRI SAYFA */}
-      <main className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col p-2.5 sm:p-4">
+      <main className="mx-auto flex w-full max-w-[1600px] flex-1 min-h-0 flex-col p-2.5 pb-14 sm:p-4 md:pb-4">
         {/* SAYFA 1: CANLI HARITA (SADECE KONUM TAKIBI) */}
         {activePage === 'map' && (
-          <section className="flex flex-1 min-h-0 flex-col gap-2.5">
+          <section className="flex flex-1 min-h-0 flex-col gap-2">
             {/* Harita Kontrol Seridi */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -764,6 +764,34 @@ export default function App() {
               )}
             </div>
 
+            {/* CANLI KONUM & HIZ OZET SERIDI (HARITANIN USTUNDE - ROZETTEN TAMAMEN UZAK) */}
+            <div className="grid shrink-0 grid-cols-4 gap-1.5">
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-1.5 text-center">
+                <div className="text-[9.5px] uppercase tracking-wider text-slate-400">X</div>
+                <div className="font-mono text-sm font-bold text-cyan-300">
+                  {receiver.x.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-1.5 text-center">
+                <div className="text-[9.5px] uppercase tracking-wider text-slate-400">Y</div>
+                <div className="font-mono text-sm font-bold text-emerald-300">
+                  {receiver.y.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-1.5 text-center">
+                <div className="text-[9.5px] uppercase tracking-wider text-slate-400">Hız</div>
+                <div className="font-mono text-sm font-bold text-amber-300">
+                  {(receiver.speed ?? 0).toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m/s</span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-1.5 text-center">
+                <div className="text-[9.5px] uppercase tracking-wider text-slate-400">Aktif</div>
+                <div className="font-mono text-sm font-bold text-violet-300">
+                  {activeBeaconCount}<span className="text-xs text-slate-500">/{mapBeaconsList.length}</span>
+                </div>
+              </div>
+            </div>
+
             {/* Tam Ekran Kartezyen Harita */}
             <div className="flex-1 min-h-0">
               <CartesianMap
@@ -777,34 +805,6 @@ export default function App() {
                 selectedBeaconId={selectedBeaconId}
                 onSelectBeacon={setSelectedBeaconId}
               />
-            </div>
-
-            {/* CANLI KONUM & HIZ OZET SERIDI */}
-            <div className="grid shrink-0 grid-cols-4 gap-2">
-              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">X</div>
-                <div className="font-mono text-sm sm:text-base font-bold text-cyan-300">
-                  {receiver.x.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">Y</div>
-                <div className="font-mono text-sm sm:text-base font-bold text-emerald-300">
-                  {receiver.y.toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m</span>
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">Hız</div>
-                <div className="font-mono text-sm sm:text-base font-bold text-amber-300">
-                  {(receiver.speed ?? 0).toFixed(2)}<span className="ml-0.5 text-[10px] text-slate-500">m/s</span>
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-800/90 bg-slate-900/80 px-2 py-2 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">Aktif</div>
-                <div className="font-mono text-sm sm:text-base font-bold text-violet-300">
-                  {activeBeaconCount}<span className="text-xs text-slate-500">/{mapBeaconsList.length}</span>
-                </div>
-              </div>
             </div>
           </section>
         )}

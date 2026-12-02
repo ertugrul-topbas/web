@@ -11,13 +11,13 @@ export const DEFAULT_ROOM = {
 };
 
 export const DEFAULT_RF_CONFIG = {
-  txPower1m: -76.0,
-  pathLossN: 2.25,
-  rssiKalmanQ: 0.04,
-  rssiKalmanR: 6.0,
+  txPower1m: -64.0,
+  pathLossN: 2.35,
+  rssiKalmanQ: 0.25,
+  rssiKalmanR: 2.0,
   posKalmanEnabled: true,
-  posKalmanQ: 0.25,     // Surec gurultusu (ivme varyansi, yuksek = daha hizli tepki)
-  posKalmanR: 0.45      // Olcum gurultusu (konum varyansi m^2, yuksek = daha yumusak)
+  posKalmanQ: 0.55,     // Surec gurultusu (hizli yurume tepkisi)
+  posKalmanR: 0.25      // Olcum gurultusu (dengeli yumusatma)
 };
 
 export const DEFAULT_BEACONS_CONFIG = {
@@ -33,7 +33,7 @@ export const DEFAULT_BEACONS_CONFIG = {
   10: { id: 10, name: 'TUBITAK_B10', x: 1.0, y: 1.0, z: 1.0, enabled: false }
 };
 
-const MEDIAN_WINDOW = 5;
+const MEDIAN_WINDOW = 3;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));

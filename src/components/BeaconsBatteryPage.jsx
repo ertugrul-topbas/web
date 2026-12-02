@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BatteryFull,
   BatteryMedium,
@@ -10,6 +10,60 @@ import {
   Pencil,
   Check
 } from 'lucide-react';
+
+// Mobil klavyede rahat silme ve hem nokta (2.8) hem virgul (2,8) destekleyen sayi kutusu
+function DecimalInput({ value, min = 0, max = 50, onCommit, className = '' }) {
+  const [text, setText] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setText(String(value));
+    }
+  }, [value, focused]);
+
+  const handleChange = (e) => {
+    const raw = e.target.value;
+    // Sadece rakam, nokta veya virgul kabul et; tamamen silmeye izin ver
+    if (!/^[0-9]*[.,]?[0-9]*$/.test(raw)) return;
+    setText(raw);
+
+    if (raw === '' || raw === '.' || raw === ',' || raw.endsWith('.') || raw.endsWith(',')) {
+      return;
+    }
+    const num = parseFloat(raw.replace(',', '.'));
+    if (Number.isFinite(num)) {
+      onCommit(Math.max(min, Math.min(max, num)));
+    }
+  };
+
+  const handleBlur = () => {
+    setFocused(false);
+    const num = parseFloat(text.replace(',', '.'));
+    if (Number.isFinite(num)) {
+      const clamped = Math.max(min, Math.min(max, num));
+      onCommit(clamped);
+      setText(String(clamped));
+    } else {
+      setText(String(value));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={text}
+      onFocus={(e) => {
+        setFocused(true);
+        e.target.select();
+      }}
+      onChange={handleChange}
+      onBlur={handleBlur}
+      className={className}
+    />
+  );
+}
 
 function getBatteryVisual(pct) {
   if (pct === null || pct === undefined) {
@@ -62,18 +116,6 @@ export default function BeaconsBatteryPage({
   const [editMode, setEditMode] = useState(false);
   const visibleBeacons = editMode ? beacons : beacons.filter((b) => b.enabled);
 
-  const handleRoomNum = (field, raw) => {
-    const val = parseFloat(raw);
-    if (!Number.isFinite(val)) return;
-    onChangeRoom({ ...room, [field]: Math.max(0.5, Math.min(50, val)) });
-  };
-
-  const handleBeaconCoord = (id, field, raw) => {
-    const val = parseFloat(raw);
-    if (!Number.isFinite(val)) return;
-    onUpdateBeacon(id, { [field]: Math.max(0, Math.min(50, val)) });
-  };
-
   return (
     <div className="mx-auto flex h-full w-full max-w-[960px] flex-col gap-3 overflow-y-auto pb-4 pr-0.5">
       {/* SADE UST BASLIK + DUZENLE BUTONU */}
@@ -112,46 +154,40 @@ export default function BeaconsBatteryPage({
       {/* DUZENLEME MODUNDA ODA BOYUTU */}
       {editMode && (
         <div className="grid grid-cols-3 gap-2 rounded-2xl border border-cyan-500/25 bg-slate-900/70 p-3">
-          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 focus-within:border-cyan-500/60">
             <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda X (m)</span>
-            <input
-              type="number"
-              step="0.5"
-              min="1"
-              max="50"
+            <DecimalInput
               value={room.maxX}
-              onChange={(e) => handleRoomNum('maxX', e.target.value)}
+              min={0.5}
+              max={50}
+              onCommit={(val) => onChangeRoom({ ...room, maxX: val })}
               className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-cyan-300 outline-none"
             />
           </label>
-          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 focus-within:border-emerald-500/60">
             <span className="block text-[10px] uppercase tracking-wider text-slate-400">Oda Y (m)</span>
-            <input
-              type="number"
-              step="0.5"
-              min="1"
-              max="50"
+            <DecimalInput
               value={room.maxY}
-              onChange={(e) => handleRoomNum('maxY', e.target.value)}
+              min={0.5}
+              max={50}
+              onCommit={(val) => onChangeRoom({ ...room, maxY: val })}
               className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-emerald-300 outline-none"
             />
           </label>
-          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 focus-within:border-violet-500/60">
             <span className="block text-[10px] uppercase tracking-wider text-slate-400">Sabit Z (m)</span>
-            <input
-              type="number"
-              step="0.1"
-              min="0"
-              max="10"
+            <DecimalInput
               value={room.fixedZ}
-              onChange={(e) => handleRoomNum('fixedZ', e.target.value)}
+              min={0}
+              max={10}
+              onCommit={(val) => onChangeRoom({ ...room, fixedZ: val })}
               className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-violet-300 outline-none"
             />
           </label>
         </div>
       )}
 
-      {/* SADE BEACON & PIL KARTLARI (3. FOTODAKI TEMIZ STIL) */}
+      {/* SADE BEACON & PIL KARTLARI */}
       <div className="space-y-2">
         {visibleBeacons.map((b) => {
           const hasBat = b.batteryPercent !== null && b.batteryPercent !== undefined;
@@ -211,24 +247,22 @@ export default function BeaconsBatteryPage({
                   ].map((axis) => (
                     <label
                       key={axis.key}
-                      className="rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 focus-within:border-cyan-500/60"
+                      className="rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 focus-within:border-cyan-500/60"
                     >
                       <span className="block text-[9.5px] uppercase text-slate-500">{axis.label}</span>
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="0"
-                        max="50"
+                      <DecimalInput
                         value={b[axis.key]}
-                        onChange={(e) => handleBeaconCoord(b.id, axis.key, e.target.value)}
-                        className={`w-full bg-transparent font-mono text-xs font-bold outline-none ${axis.color}`}
+                        min={0}
+                        max={50}
+                        onCommit={(val) => onUpdateBeacon(b.id, { [axis.key]: val })}
+                        className={`w-full bg-transparent font-mono text-sm font-bold outline-none ${axis.color}`}
                       />
                     </label>
                   ))}
                 </div>
               )}
 
-              {/* Sinyal + Mesafe + Pil Cubugu (3. Fotodaki Temiz Gorunum) */}
+              {/* Sinyal + Mesafe + Pil Cubugu */}
               <div className="mt-2.5 flex items-center gap-3">
                 <BatIcon className={`h-3.5 w-3.5 shrink-0 ${batVis.text}`} />
                 <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800/90">

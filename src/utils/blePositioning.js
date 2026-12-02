@@ -33,7 +33,8 @@ export const DEFAULT_BEACONS_CONFIG = {
   10: { id: 10, name: 'TUBITAK_B10', x: 1.0, y: 1.0, z: 1.0, enabled: false }
 };
 
-const MEDIAN_WINDOW = 3;
+const MEDIAN_WINDOW = 5;
+const MAX_RSSI_STEP_DB = 11.0; // Tek pakette ani multipath sicramalarini sinirla
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -220,8 +221,18 @@ export class BrowserPositioningEngine {
 
     b.rssiRaw = rssi;
 
+    // Ani RSSI sicrama kapisi (Outlier / Jump Gate):
+    // Tek pakette aniden +15 / -15 dBm sicrayan yansima gurultusunu yumusat
+    let gatedRssi = rssi;
+    if (b.hasData && Number.isFinite(b.rssiFiltered)) {
+      const delta = rssi - b.rssiFiltered;
+      if (Math.abs(delta) > MAX_RSSI_STEP_DB) {
+        gatedRssi = b.rssiFiltered + Math.sign(delta) * MAX_RSSI_STEP_DB;
+      }
+    }
+
     // Katman 1: 5'li Medyan + 1D RSSI Kalman Filtresi
-    b.rssiBuf.push(rssi);
+    b.rssiBuf.push(gatedRssi);
     if (b.rssiBuf.length > MEDIAN_WINDOW) b.rssiBuf.shift();
     const rssiMed = median(b.rssiBuf);
 

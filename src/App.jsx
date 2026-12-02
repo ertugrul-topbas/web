@@ -15,11 +15,13 @@ import {
   AlertTriangle,
   BatteryWarning,
   X,
-  Activity
+  Activity,
+  Brain
 } from 'lucide-react';
 import CartesianMap from './components/CartesianMap.jsx';
 import BeaconsBatteryPage from './components/BeaconsBatteryPage.jsx';
 import KalmanSettingsPage from './components/KalmanSettingsPage.jsx';
+import AiTrainingPage from './components/AiTrainingPage.jsx';
 import {
   BrowserPositioningEngine,
   KalmanFilter2D,
@@ -28,12 +30,16 @@ import {
   DEFAULT_BEACONS_CONFIG
 } from './utils/blePositioning.js';
 import { parseDxfRaw, scaleDxfToMeters } from './utils/dxfParser.js';
+import { predictWKNN, trainMLP, predictMLP, predictHybrid } from './utils/aiPositioning.js';
 
 const STORAGE_KEYS = {
   room: 'tubitak_ble_room_v2',
   rf: 'tubitak_ble_rf_v3',
   beacons: 'tubitak_ble_beacons_v2',
-  floorPlan: 'tubitak_ble_floorplan_v1'
+  floorPlan: 'tubitak_ble_floorplan_v1',
+  fingerprints: 'tubitak_ble_fingerprints_v1',
+  mlpModel: 'tubitak_ble_mlp_v1',
+  positioningMode: 'tubitak_ble_pos_mode_v1'
 };
 
 function loadJson(key, fallback) {
@@ -81,6 +87,32 @@ export default function App() {
   });
   const [floorPlanError, setFloorPlanError] = useState(null);
 
+  // Yapay Zeka (RF Fingerprinting + MLP) Durumlari
+  const [fingerprints, setFingerprints] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.fingerprints);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [mlpModel, setMlpModel] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.mlpModel);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [positioningMode, setPositioningMode] = useState(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.positioningMode) || 'trilateration';
+    } catch {
+      return 'trilateration';
+    }
+  });
+
   // Baglanti ve Mod Durumlari
   const [wsConnected, setWsConnected] = useState(false);
   const [serialConnected, setSerialConnected] = useState(false);
@@ -124,20 +156,60 @@ export default function App() {
   const bleListenerRef = useRef(null);
   const engineRef = useRef(new BrowserPositioningEngine(rfConfig, room, beaconsConfig));
   const externalKalmanRef = useRef(new KalmanFilter2D(rfConfig.posKalmanQ, rfConfig.posKalmanR));
+  const aiKalmanRef = useRef(new KalmanFilter2D(rfConfig.posKalmanQ, rfConfig.posKalmanR));
   const rfConfigRef = useRef(rfConfig);
   const roomRef = useRef(room);
+  const beaconsConfigRef = useRef(beaconsConfig);
+  const fingerprintsRef = useRef(fingerprints);
+  const mlpModelRef = useRef(mlpModel);
+  const positioningModeRef = useRef(positioningMode);
 
   // Ayarlari localStorage ve motorlara senkronize et
   useEffect(() => {
     rfConfigRef.current = rfConfig;
     roomRef.current = room;
+    beaconsConfigRef.current = beaconsConfig;
     localStorage.setItem(STORAGE_KEYS.room, JSON.stringify(room));
     localStorage.setItem(STORAGE_KEYS.rf, JSON.stringify(rfConfig));
     localStorage.setItem(STORAGE_KEYS.beacons, JSON.stringify(beaconsConfig));
 
     engineRef.current.updateConfig(rfConfig, room, beaconsConfig);
     externalKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
+    aiKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
   }, [room, rfConfig, beaconsConfig]);
+
+  // Yapay Zeka verilerini localStorage ve ref'lere senkronize et
+  useEffect(() => {
+    fingerprintsRef.current = fingerprints;
+    try {
+      localStorage.setItem(STORAGE_KEYS.fingerprints, JSON.stringify(fingerprints));
+    } catch {
+      // ignore
+    }
+  }, [fingerprints]);
+
+  useEffect(() => {
+    mlpModelRef.current = mlpModel;
+    try {
+      if (mlpModel) {
+        localStorage.setItem(STORAGE_KEYS.mlpModel, JSON.stringify(mlpModel));
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.mlpModel);
+      }
+    } catch {
+      // ignore
+    }
+  }, [mlpModel]);
+
+  useEffect(() => {
+    positioningModeRef.current = positioningMode;
+    aiKalmanRef.current.reset();
+    try {
+      localStorage.setItem(STORAGE_KEYS.positioningMode, positioningMode);
+    } catch {
+      // ignore
+    }
+  }, [positioningMode]);
 
   // Kat planini localStorage'a kaydet (buyuk gorsellerde kota hatasini yut)
   useEffect(() => {
@@ -192,6 +264,56 @@ export default function App() {
     a.download = `tubitak_kalman_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  // Secili konum motoruna gore (Klasik / WKNN / MLP / Hibrit) canli alici konumunu hesapla
+  const resolveReceiverPosition = (res) => {
+    if (!res) return null;
+    const mode = positioningModeRef.current;
+    if (mode === 'trilateration') return res.receiver;
+
+    const now = Date.now();
+    const liveRssiMap = {};
+    for (const b of Object.values(res.beacons || {})) {
+      if (b.enabled && Number.isFinite(b.rssi) && b.lastSeen && now - b.lastSeen <= 8500) {
+        liveRssiMap[b.id] = b.rssi;
+      }
+    }
+    const enabledIds = Object.values(beaconsConfigRef.current)
+      .filter((b) => b.enabled)
+      .map((b) => b.id);
+
+    let aiPred = null;
+    if (mode === 'wknn') {
+      aiPred = predictWKNN(fingerprintsRef.current, liveRssiMap, enabledIds, roomRef.current, 3);
+    } else if (mode === 'mlp') {
+      aiPred = predictMLP(mlpModelRef.current, liveRssiMap, roomRef.current);
+    } else if (mode === 'hybrid') {
+      aiPred = predictHybrid(
+        fingerprintsRef.current,
+        mlpModelRef.current,
+        liveRssiMap,
+        enabledIds,
+        roomRef.current
+      );
+    }
+
+    if (!aiPred) return res.receiver;
+
+    const cfg = rfConfigRef.current;
+    const kf = aiKalmanRef.current.update(aiPred.x, aiPred.y, now, roomRef.current);
+    return {
+      ...res.receiver,
+      x: cfg.posKalmanEnabled ? kf.x : aiPred.x,
+      y: cfg.posKalmanEnabled ? kf.y : aiPred.y,
+      rawX: aiPred.x,
+      rawY: aiPred.y,
+      vx: kf.vx,
+      vy: kf.vy,
+      speed: kf.speed,
+      uncertainty: kf.uncertainty,
+      valid: true
+    };
   };
 
   // Disaridan gelen ham konum (USB/WebSocket) uzerinde 2D Kalman uygula
@@ -358,9 +480,10 @@ export default function App() {
         if (foundId >= 1 && foundId <= 10 && typeof event.rssi === 'number') {
           const res = engineRef.current.ingestReading(foundId, event.rssi, battery);
           if (res) {
+            const finalRec = resolveReceiverPosition(res);
             setLiveTelemetry(res.beacons);
-            setReceiver(res.receiver);
-            appendRecord(res.receiver, res.beacons);
+            setReceiver(finalRec);
+            appendRecord(finalRec, res.beacons);
 
             const b = res.beacons[foundId];
             if (b) {
@@ -376,7 +499,7 @@ export default function App() {
                 },
                 {
                   ts: Date.now(),
-                  text: `KONUM -> X: ${res.receiver.x.toFixed(2)} m | Y: ${res.receiver.y.toFixed(2)} m | Ham:(${res.receiver.rawX.toFixed(2)}, ${res.receiver.rawY.toFixed(2)}) [Verici: ${res.receiver.activeCount}]`
+                  text: `KONUM -> X: ${finalRec.x.toFixed(2)} m | Y: ${finalRec.y.toFixed(2)} m | Ham:(${finalRec.rawX.toFixed(2)}, ${finalRec.rawY.toFixed(2)}) [Verici: ${finalRec.activeCount}]`
                 }
               ]);
             }
@@ -437,14 +560,15 @@ export default function App() {
       });
 
       if (lastRes) {
+        const finalRec = resolveReceiverPosition(lastRes);
         setLiveTelemetry(lastRes.beacons);
-        setReceiver(lastRes.receiver);
-        appendRecord(lastRes.receiver, lastRes.beacons);
+        setReceiver(finalRec);
+        appendRecord(finalRec, lastRes.beacons);
         setLogs((prev) => [
           ...prev.slice(-26),
           {
             ts: now,
-            text: `KONUM -> Kalman:(${lastRes.receiver.x.toFixed(2)}, ${lastRes.receiver.y.toFixed(2)}) | Ham:(${lastRes.receiver.rawX.toFixed(2)}, ${lastRes.receiver.rawY.toFixed(2)}) [Verici: ${lastRes.receiver.activeCount}]`
+            text: `KONUM -> Kalman:(${finalRec.x.toFixed(2)}, ${finalRec.y.toFixed(2)}) | Ham:(${finalRec.rawX.toFixed(2)}, ${finalRec.rawY.toFixed(2)}) [Verici: ${finalRec.activeCount}]`
           }
         ]);
       }
@@ -497,9 +621,10 @@ export default function App() {
               : null;
             const res = engineRef.current.ingestReading(id, rssi, bat);
             if (res) {
+              const finalRec = resolveReceiverPosition(res);
               setLiveTelemetry(res.beacons);
-              setReceiver(res.receiver);
-              appendRecord(res.receiver, res.beacons);
+              setReceiver(finalRec);
+              appendRecord(finalRec, res.beacons);
             }
           }
         }
@@ -636,8 +761,63 @@ export default function App() {
     setFloorPlanError(null);
   };
 
+  // Yapay Zeka (Fingerprinting & MLP) Yonetim Fonksiyonlari
+  const handleAddFingerprint = (fp) => {
+    setFingerprints((prev) => [...prev, fp]);
+  };
+
+  const handleDeleteFingerprint = (id) => {
+    setFingerprints((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleClearFingerprints = () => {
+    setFingerprints([]);
+    setMlpModel(null);
+    setPositioningMode('trilateration');
+  };
+
+  const handleTrainMlp = () => {
+    const enabledIds = Object.values(beaconsConfig)
+      .filter((b) => b.enabled)
+      .map((b) => b.id);
+    const trained = trainMLP(fingerprints, enabledIds, room);
+    setMlpModel(trained);
+    return trained;
+  };
+
+  const handleExportDataset = () => {
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      room,
+      fingerprints,
+      mlpModel
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tubitak_ai_dataset_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportDataset = (jsonText) => {
+    const data = JSON.parse(jsonText);
+    const list = Array.isArray(data) ? data : data?.fingerprints;
+    if (!Array.isArray(list) || list.length === 0) {
+      throw new Error('JSON içinde geçerli referans noktası bulunamadı.');
+    }
+    setFingerprints(list);
+    if (data?.mlpModel && Array.isArray(data.mlpModel.beaconIds)) {
+      setMlpModel(data.mlpModel);
+    }
+    return list.length;
+  };
+
   const navItems = [
     { id: 'map', label: 'Canlı Harita', icon: MapIcon },
+    { id: 'ai', label: 'Yapay Zeka', icon: Brain, badge: fingerprints.length > 0 ? String(fingerprints.length) : undefined },
     { id: 'beacons', label: 'Beacon & Pil', icon: Radio, badge: `${activeBeaconCount}/${mapBeaconsList.length}` },
     { id: 'settings', label: 'Kalman & Ayar', icon: Sliders }
   ];
@@ -738,9 +918,9 @@ export default function App() {
         </div>
       </header>
 
-      {/* MOBIL 3 SAYFA SEKMELERI (USTTE - NETLIFY ROZETINDEN UZAK) */}
-      <nav className="shrink-0 border-b border-slate-800/80 bg-[#070b16]/95 px-2.5 py-1.5 md:hidden">
-        <div className="grid grid-cols-3 gap-1.5">
+      {/* MOBIL 4 SAYFA SEKMELERI (USTTE - NETLIFY ROZETINDEN UZAK) */}
+      <nav className="shrink-0 border-b border-slate-800/80 bg-[#070b16]/95 px-2 py-1.5 md:hidden">
+        <div className="grid grid-cols-4 gap-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activePage === item.id;
@@ -748,7 +928,7 @@ export default function App() {
               <button
                 key={item.id}
                 onClick={() => setActivePage(item.id)}
-                className={`flex items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-semibold transition ${
+                className={`flex items-center justify-center gap-1 rounded-xl px-1 py-2 text-[10.5px] font-semibold transition ${
                   isActive
                     ? 'border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.14)]'
                     : 'border border-slate-800/80 bg-slate-900/50 text-slate-400 hover:text-slate-200'
@@ -855,6 +1035,35 @@ export default function App() {
                   <Sparkles className="h-3.5 w-3.5" />
                   <span>İz</span>
                 </button>
+
+                {/* Hizli Klasik / Yapay Zeka Konum Motoru Gecisi */}
+                {fingerprints.length > 0 && (
+                  <button
+                    onClick={() => {
+                      const order = mlpModel
+                        ? ['trilateration', 'wknn', 'mlp', 'hybrid']
+                        : ['trilateration', 'wknn'];
+                      const next = order[(order.indexOf(positioningMode) + 1) % order.length];
+                      setPositioningMode(next);
+                    }}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      positioningMode !== 'trilateration'
+                        ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
+                        : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:border-purple-500/40'
+                    }`}
+                  >
+                    <Brain className="h-3.5 w-3.5" />
+                    <span>
+                      {positioningMode === 'trilateration'
+                        ? 'Mod: Klasik'
+                        : positioningMode === 'wknn'
+                          ? 'Mod: AI (WKNN)'
+                          : positioningMode === 'mlp'
+                            ? 'Mod: AI (MLP)'
+                            : 'Mod: Hibrit'}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {!serialConnected && !demoMode && !phoneBleActive && (
@@ -903,6 +1112,7 @@ export default function App() {
                 receiver={receiver}
                 room={room}
                 floorPlan={floorPlan}
+                fingerprints={positioningMode !== 'trilateration' ? fingerprints : []}
                 showCircles={showCircles}
                 showMotionBlur={showMotionBlur}
                 showRawMarker={showRawMarker}
@@ -912,6 +1122,33 @@ export default function App() {
               />
             </div>
           </section>
+        )}
+
+        {/* SAYFA 2: YAPAY ZEKA (RF FINGERPRINTING & MLP SINIR AGI) */}
+        {activePage === 'ai' && (
+          <AiTrainingPage
+            room={room}
+            floorPlan={floorPlan}
+            beacons={mapBeaconsList}
+            receiver={receiver}
+            fingerprints={fingerprints}
+            mlpModel={mlpModel}
+            positioningMode={positioningMode}
+            onChangePositioningMode={setPositioningMode}
+            onAddFingerprint={handleAddFingerprint}
+            onDeleteFingerprint={handleDeleteFingerprint}
+            onClearFingerprints={handleClearFingerprints}
+            onTrainMlp={handleTrainMlp}
+            onExportDataset={handleExportDataset}
+            onImportDataset={handleImportDataset}
+            phoneBleActive={phoneBleActive}
+            onTogglePhoneBle={togglePhoneBle}
+            demoMode={demoMode}
+            onToggleDemo={() => {
+              if (phoneBleActive) stopPhoneBle();
+              setDemoMode((v) => !v);
+            }}
+          />
         )}
 
         {/* SAYFA 2: BEACON KONUM GIRISI & PIL YUZDELERI */}

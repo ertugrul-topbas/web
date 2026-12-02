@@ -13,6 +13,9 @@ export default function CartesianMap({
   receiver,
   room = { maxX: 4.0, maxY: 3.0 },
   floorPlan = null,
+  fingerprints = [],
+  pickTarget = null,
+  onMapPick = null,
   showCircles,
   showMotionBlur,
   showRawMarker = true,
@@ -20,6 +23,7 @@ export default function CartesianMap({
   selectedBeaconId,
   onSelectBeacon
 }) {
+  const svgRef = useRef(null);
   const bounds = useMemo(() => {
     let maxX = Math.max(1.0, Number(room?.maxX) || 4.0);
     let maxY = Math.max(1.0, Number(room?.maxY) || 3.0);
@@ -50,6 +54,20 @@ export default function CartesianMap({
 
   const toSvgX = (x) => originX + (x - bounds.minX) * scale;
   const toSvgY = (y) => originY - (y - bounds.minY) * scale;
+
+  const handleSvgClick = (e) => {
+    if (!onMapPick || !svgRef.current) return;
+    const svg = svgRef.current;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX;
+    pt.y = e.clientY;
+    const local = pt.matrixTransform(ctm.inverse());
+    const xM = Math.max(0, Math.min(bounds.maxX, bounds.minX + (local.x - originX) / scale));
+    const yM = Math.max(0, Math.min(bounds.maxY, bounds.minY + (originY - local.y) / scale));
+    onMapPick(Number(xM.toFixed(2)), Number(yM.toFixed(2)));
+  };
 
   // 60 FPS yumusak interpolasyon + Bullet-Trace (fade-in / fade-out) kuyrugu
   const targetRef = useRef({ x: receiver.x, y: receiver.y });
@@ -175,8 +193,10 @@ export default function CartesianMap({
 
       <div className="relative flex flex-1 items-center justify-center p-1 sm:p-2 min-h-0">
         <svg
+          ref={svgRef}
+          onClick={handleSvgClick}
           viewBox={`0 0 ${vbWidth} ${vbHeight}`}
-          className="w-full h-full select-none"
+          className={`w-full h-full select-none ${onMapPick ? 'cursor-crosshair' : ''}`}
           preserveAspectRatio="xMidYMid meet"
         >
           <defs>
@@ -351,6 +371,44 @@ export default function CartesianMap({
                   />
                 );
               })}
+            </g>
+          )}
+
+          {/* Kayitli Yapay Zeka Referans Noktalari (RF Parmak Izleri) */}
+          {fingerprints.length > 0 && (
+            <g>
+              {fingerprints.map((fp, idx) => {
+                const fx = toSvgX(fp.x);
+                const fy = toSvgY(fp.y);
+                return (
+                  <g key={fp.id || `fp-${idx}`} transform={`translate(${fx}, ${fy})`}>
+                    <circle
+                      r="5.5"
+                      fill="rgba(168, 85, 247, 0.25)"
+                      stroke="#c084fc"
+                      strokeWidth="1.4"
+                    />
+                    <circle r="2" fill="#e9d5ff" />
+                    <text
+                      y="-9"
+                      textAnchor="middle"
+                      className="fill-purple-300 font-mono text-[9.5px] font-bold"
+                    >
+                      P{idx + 1}
+                    </text>
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
+          {/* Egitim Modu Hedef Secim Isaretcisi (Gercek Konum Pin) */}
+          {pickTarget && (
+            <g transform={`translate(${toSvgX(pickTarget.x)}, ${toSvgY(pickTarget.y)})`}>
+              <circle r="13" fill="rgba(217, 70, 239, 0.16)" stroke="#e879f9" strokeWidth="1.8" strokeDasharray="3 3" />
+              <line x1="-17" y1="0" x2="17" y2="0" stroke="#f0abfc" strokeWidth="1.5" />
+              <line x1="0" y1="-17" x2="0" y2="17" stroke="#f0abfc" strokeWidth="1.5" />
+              <circle r="4" fill="#e879f9" stroke="#ffffff" strokeWidth="1.4" />
             </g>
           )}
 

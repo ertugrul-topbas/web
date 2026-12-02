@@ -27,11 +27,13 @@ import {
   DEFAULT_RF_CONFIG,
   DEFAULT_BEACONS_CONFIG
 } from './utils/blePositioning.js';
+import { parseDxfRaw, scaleDxfToMeters } from './utils/dxfParser.js';
 
 const STORAGE_KEYS = {
   room: 'tubitak_ble_room_v2',
   rf: 'tubitak_ble_rf_v3',
-  beacons: 'tubitak_ble_beacons_v2'
+  beacons: 'tubitak_ble_beacons_v2',
+  floorPlan: 'tubitak_ble_floorplan_v1'
 };
 
 function loadJson(key, fallback) {
@@ -69,6 +71,15 @@ export default function App() {
   const [room, setRoom] = useState(() => loadJson(STORAGE_KEYS.room, DEFAULT_ROOM));
   const [rfConfig, setRfConfig] = useState(() => loadJson(STORAGE_KEYS.rf, DEFAULT_RF_CONFIG));
   const [beaconsConfig, setBeaconsConfig] = useState(() => loadBeaconsConfig());
+  const [floorPlan, setFloorPlan] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.floorPlan);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [floorPlanError, setFloorPlanError] = useState(null);
 
   // Baglanti ve Mod Durumlari
   const [wsConnected, setWsConnected] = useState(false);
@@ -127,6 +138,19 @@ export default function App() {
     engineRef.current.updateConfig(rfConfig, room, beaconsConfig);
     externalKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
   }, [room, rfConfig, beaconsConfig]);
+
+  // Kat planini localStorage'a kaydet (buyuk gorsellerde kota hatasini yut)
+  useEffect(() => {
+    try {
+      if (floorPlan) {
+        localStorage.setItem(STORAGE_KEYS.floorPlan, JSON.stringify(floorPlan));
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.floorPlan);
+      }
+    } catch {
+      // localStorage kotasi dolsa bile aktif oturumda calismaya devam et
+    }
+  }, [floorPlan]);
 
   useEffect(() => {
     isRecordingRef.current = isRecording;
@@ -532,6 +556,86 @@ export default function App() {
     setBeaconsConfig(DEFAULT_BEACONS_CONFIG);
   };
 
+  // AutoCAD DXF veya Gorsel Kat Plani Yukleme
+  const handleUploadFloorPlan = async (file) => {
+    setFloorPlanError(null);
+    const lower = file.name.toLowerCase();
+
+    if (lower.endsWith('.dxf')) {
+      try {
+        const text = await file.text();
+        if (text.startsWith('AutoCAD Binary DXF')) {
+          throw new Error(
+            'Binary DXF algılandı. AutoCAD\'de "Farklı Kaydet -> AutoCAD DXF (ASCII)" olarak kaydedip tekrar yükleyin.'
+          );
+        }
+        const parsed = parseDxfRaw(text);
+        const scaled = scaleDxfToMeters(parsed, parsed.detectedUnit);
+        setFloorPlan({
+          type: 'dxf',
+          name: file.name,
+          unit: parsed.detectedUnit,
+          factor: scaled.factor,
+          rawWidth: parsed.rawWidth,
+          rawHeight: parsed.rawHeight,
+          segments: parsed.segments,
+          circles: parsed.circles,
+          entityCount: parsed.entityCount,
+          opacity: 0.8
+        });
+        setRoom((prev) => ({
+          ...prev,
+          maxX: scaled.widthM,
+          maxY: scaled.heightM
+        }));
+      } catch (err) {
+        setFloorPlanError(err?.message || 'DXF dosyası okunamadı.');
+      }
+      return;
+    }
+
+    if (/\.(png|jpe?g|webp|svg)$/i.test(lower)) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        setFloorPlan({
+          type: 'image',
+          name: file.name,
+          dataUrl: reader.result,
+          opacity: 0.45
+        });
+      };
+      reader.onerror = () => setFloorPlanError('Görsel dosyası okunamadı.');
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    setFloorPlanError('Desteklenmeyen dosya türü. Lütfen .dxf, .png, .jpg veya .svg yükleyin.');
+  };
+
+  const handleChangeFloorPlanUnit = (newUnit) => {
+    if (!floorPlan || floorPlan.type !== 'dxf') return;
+    const scaled = scaleDxfToMeters(floorPlan, newUnit);
+    setFloorPlan((prev) => ({
+      ...prev,
+      unit: newUnit,
+      factor: scaled.factor
+    }));
+    setRoom((prev) => ({
+      ...prev,
+      maxX: scaled.widthM,
+      maxY: scaled.heightM
+    }));
+  };
+
+  const handleChangeFloorPlanOpacity = (opacity) => {
+    setFloorPlan((prev) => (prev ? { ...prev, opacity } : prev));
+  };
+
+  const handleClearFloorPlan = () => {
+    setFloorPlan(null);
+    setFloorPlanError(null);
+  };
+
   const navItems = [
     { id: 'map', label: 'Canlı Harita', icon: MapIcon },
     { id: 'beacons', label: 'Beacon & Pil', icon: Radio, badge: `${activeBeaconCount}/${mapBeaconsList.length}` },
@@ -798,6 +902,7 @@ export default function App() {
                 beacons={mapBeaconsList}
                 receiver={receiver}
                 room={room}
+                floorPlan={floorPlan}
                 showCircles={showCircles}
                 showMotionBlur={showMotionBlur}
                 showRawMarker={showRawMarker}
@@ -817,6 +922,12 @@ export default function App() {
             beacons={allBeaconsList}
             onUpdateBeacon={handleUpdateBeacon}
             onResetDefaults={handleResetDefaults}
+            floorPlan={floorPlan}
+            floorPlanError={floorPlanError}
+            onUploadFloorPlan={handleUploadFloorPlan}
+            onChangeFloorPlanUnit={handleChangeFloorPlanUnit}
+            onChangeFloorPlanOpacity={handleChangeFloorPlanOpacity}
+            onClearFloorPlan={handleClearFloorPlan}
           />
         )}
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BatteryFull,
   BatteryMedium,
@@ -8,7 +8,11 @@ import {
   Signal,
   Power,
   Pencil,
-  Check
+  Check,
+  Upload,
+  Trash2,
+  Layers,
+  AlertCircle
 } from 'lucide-react';
 
 // Mobil klavyede rahat silme ve hem nokta (2.8) hem virgul (2,8) destekleyen sayi kutusu
@@ -111,10 +115,25 @@ export default function BeaconsBatteryPage({
   onChangeRoom,
   beacons,
   onUpdateBeacon,
-  onResetDefaults
+  onResetDefaults,
+  floorPlan = null,
+  floorPlanError = null,
+  onUploadFloorPlan,
+  onChangeFloorPlanUnit,
+  onChangeFloorPlanOpacity,
+  onClearFloorPlan
 }) {
   const [editMode, setEditMode] = useState(false);
+  const fileInputRef = useRef(null);
   const visibleBeacons = editMode ? beacons : beacons.filter((b) => b.enabled);
+
+  const handleFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (file && onUploadFloorPlan) {
+      onUploadFloorPlan(file);
+    }
+    e.target.value = '';
+  };
 
   return (
     <div className="mx-auto flex h-full w-full max-w-[960px] flex-col gap-3 overflow-y-auto pb-4 pr-0.5">
@@ -159,7 +178,7 @@ export default function BeaconsBatteryPage({
             <DecimalInput
               value={room.maxX}
               min={0.5}
-              max={50}
+              max={100}
               onCommit={(val) => onChangeRoom({ ...room, maxX: val })}
               className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-cyan-300 outline-none"
             />
@@ -169,7 +188,7 @@ export default function BeaconsBatteryPage({
             <DecimalInput
               value={room.maxY}
               min={0.5}
-              max={50}
+              max={100}
               onCommit={(val) => onChangeRoom({ ...room, maxY: val })}
               className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-emerald-300 outline-none"
             />
@@ -186,6 +205,106 @@ export default function BeaconsBatteryPage({
           </label>
         </div>
       )}
+
+      {/* KAT PLANI YUKLEYICI (AutoCAD DXF veya PNG/JPG/SVG) */}
+      <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/10 text-sky-300">
+              <Layers className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-xs font-bold text-white">Kat Planı (AutoCAD DXF / Görsel)</h3>
+              <p className="text-[10.5px] text-slate-400">
+                {floorPlan
+                  ? `${floorPlan.name} · ${
+                      floorPlan.type === 'dxf'
+                        ? `${floorPlan.entityCount} çizgi (${floorPlan.unit})`
+                        : 'Arka Plan Görseli'
+                    }`
+                  : 'Koridor veya oda çiziminizi (.dxf, .png, .jpg, .svg) haritaya yükleyin'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".dxf,.png,.jpg,.jpeg,.webp,.svg"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 transition"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{floorPlan ? 'Değiştir' : 'Plan Yükle'}</span>
+            </button>
+            {floorPlan && (
+              <button
+                onClick={onClearFloorPlan}
+                className="flex items-center gap-1 rounded-xl border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 transition"
+                title="Kat planını kaldır"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Kaldır</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {floorPlanError && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-[11px] text-rose-200">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span>{floorPlanError}</span>
+          </div>
+        )}
+
+        {floorPlan && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-2.5">
+            {floorPlan.type === 'dxf' && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-400">DXF Birimi:</span>
+                <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950/80 p-0.5">
+                  {['mm', 'cm', 'm'].map((u) => (
+                    <button
+                      key={u}
+                      onClick={() => onChangeFloorPlanUnit && onChangeFloorPlanUnit(u)}
+                      className={`rounded-md px-2.5 py-0.5 font-mono text-[11px] font-semibold transition ${
+                        floorPlan.unit === u
+                          ? 'bg-sky-500/25 text-sky-200 border border-sky-500/40'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <label className="flex flex-1 min-w-[160px] max-w-[260px] items-center gap-2">
+              <span className="text-[11px] text-slate-400 whitespace-nowrap">Opaklık</span>
+              <input
+                type="range"
+                min="0.15"
+                max="1"
+                step="0.05"
+                value={floorPlan.opacity ?? 0.75}
+                onChange={(e) =>
+                  onChangeFloorPlanOpacity && onChangeFloorPlanOpacity(parseFloat(e.target.value))
+                }
+                className="h-1.5 flex-1 accent-sky-400 cursor-pointer"
+              />
+              <span className="w-9 text-right font-mono text-[11px] text-sky-300">
+                %{Math.round((floorPlan.opacity ?? 0.75) * 100)}
+              </span>
+            </label>
+          </div>
+        )}
+      </div>
 
       {/* SADE BEACON & PIL KARTLARI */}
       <div className="space-y-2">
@@ -253,7 +372,7 @@ export default function BeaconsBatteryPage({
                       <DecimalInput
                         value={b[axis.key]}
                         min={0}
-                        max={50}
+                        max={100}
                         onCommit={(val) => onUpdateBeacon(b.id, { [axis.key]: val })}
                         className={`w-full bg-transparent font-mono text-sm font-bold outline-none ${axis.color}`}
                       />

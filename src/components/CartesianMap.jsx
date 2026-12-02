@@ -12,6 +12,7 @@ export default function CartesianMap({
   beacons,
   receiver,
   room = { maxX: 4.0, maxY: 3.0 },
+  floorPlan = null,
   showCircles,
   showMotionBlur,
   showRawMarker = true,
@@ -120,12 +121,12 @@ export default function CartesianMap({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const xStep = bounds.maxX > 10 ? 1.0 : 0.5;
+  const xStep = bounds.maxX > 24 ? 5.0 : bounds.maxX > 12 ? 2.0 : bounds.maxX > 6 ? 1.0 : 0.5;
   const xTicks = [];
   for (let x = 0; x <= bounds.maxX + 0.001; x += xStep) {
     xTicks.push(Number(x.toFixed(2)));
   }
-  const yStep = bounds.maxY > 10 ? 1.0 : 0.5;
+  const yStep = bounds.maxY > 24 ? 5.0 : bounds.maxY > 12 ? 2.0 : bounds.maxY > 6 ? 1.0 : 0.5;
   const yTicks = [];
   for (let y = 0; y <= bounds.maxY + 0.001; y += yStep) {
     yTicks.push(Number(y.toFixed(2)));
@@ -220,6 +221,19 @@ export default function CartesianMap({
             rx="4"
           />
 
+          {/* Yuklenen Gorsel Kat Plani (PNG/JPG/SVG) */}
+          {floorPlan?.type === 'image' && floorPlan.dataUrl && (
+            <image
+              href={floorPlan.dataUrl}
+              x={toSvgX(0)}
+              y={toSvgY(bounds.maxY)}
+              width={drawW}
+              height={drawH}
+              preserveAspectRatio="none"
+              opacity={floorPlan.opacity ?? 0.45}
+            />
+          )}
+
           {/* Dikey Grid (X) */}
           {xTicks.map((x) => {
             const sx = toSvgX(x);
@@ -304,6 +318,41 @@ export default function CartesianMap({
           <text x={originX} y={toSvgY(bounds.maxY) - 30} textAnchor="middle" className="fill-cyan-400 font-mono text-[13px] font-bold">
             +Y
           </text>
+
+          {/* AutoCAD DXF Kat Plani (Vektorel Duvar / Cizgi / Cemberler) */}
+          {floorPlan?.type === 'dxf' && (
+            <g opacity={floorPlan.opacity ?? 0.8}>
+              {(floorPlan.segments || []).map(([x1, y1, x2, y2], idx) => {
+                const f = floorPlan.factor ?? 1;
+                return (
+                  <line
+                    key={`dxf-s-${idx}`}
+                    x1={toSvgX(x1 * f)}
+                    y1={toSvgY(y1 * f)}
+                    x2={toSvgX(x2 * f)}
+                    y2={toSvgY(y2 * f)}
+                    stroke="#7dd3fc"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                  />
+                );
+              })}
+              {(floorPlan.circles || []).map(([cx, cy, r], idx) => {
+                const f = floorPlan.factor ?? 1;
+                return (
+                  <circle
+                    key={`dxf-c-${idx}`}
+                    cx={toSvgX(cx * f)}
+                    cy={toSvgY(cy * f)}
+                    r={Math.max(0.5, r * f * scale)}
+                    fill="none"
+                    stroke="#7dd3fc"
+                    strokeWidth="1.6"
+                  />
+                );
+              })}
+            </g>
+          )}
 
           {/* Trilaterasyon Mesafe Cemberleri */}
           {showCircles &&
@@ -588,6 +637,7 @@ export default function CartesianMap({
           )}
         </div>
         <span className="font-mono text-[10.5px] text-slate-500">
+          {floorPlan ? `${floorPlan.type === 'dxf' ? 'DXF' : 'Plan'} · ` : ''}
           {bounds.maxX.toFixed(1)}m × {bounds.maxY.toFixed(1)}m
         </span>
       </div>

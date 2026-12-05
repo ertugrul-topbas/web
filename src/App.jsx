@@ -362,13 +362,22 @@ export default function App() {
     return () => clearInterval(timer);
   }, [benchRunning]);
 
-  const handleToggleBench = () => {
+  const handleToggleBench = (confirmedCoord = null) => {
     if (benchRunning) {
       setBenchRunning(false);
       return;
     }
     const existing = benchRows.filter((r) => r.pointId === selectedPointId).length;
     if (existing >= 10) return;
+
+    if (confirmedCoord && typeof confirmedCoord.x === 'number' && typeof confirmedCoord.y === 'number') {
+      const updated = benchPointsRef.current.map((p) =>
+        p.id === selectedPointId ? { ...p, x: confirmedCoord.x, y: confirmedCoord.y } : p
+      );
+      benchPointsRef.current = updated;
+      setBenchPoints(updated);
+    }
+
     setBenchRunning(true);
   };
 
@@ -379,14 +388,14 @@ export default function App() {
   const handleExportBenchCsv = () => {
     if (benchRows.length === 0) return;
     const header =
-      'Zaman;Nokta;Olcum_No;Gercek_X_m;Gercek_Y_m;Kalman_X_m;Kalman_Y_m;Konum_Hatasi_m;Konum_Hatasi_cm;Ort_RSSI_dBm;Paket_Sayisi_5sn;Aktif_Beacon;Beacon_RSSI_Detay';
+      'Gercek_Konum;Gercek_X_m;Gercek_Y_m;Nokta;Olcum_No;Kalman_X_m;Kalman_Y_m;Konum_Hatasi_m;Konum_Hatasi_cm;Ort_RSSI_dBm;Paket_Sayisi_5sn;Aktif_Beacon;Zaman;Beacon_RSSI_Detay';
     const rows = benchRows.map((r) =>
       [
-        r.ts,
-        r.pointLabel,
-        r.sampleNo,
+        `"(${r.trueX.toFixed(2)}, ${r.trueY.toFixed(2)}) m"`,
         r.trueX.toFixed(2),
         r.trueY.toFixed(2),
+        r.pointLabel,
+        r.sampleNo,
         r.kalmanX.toFixed(2),
         r.kalmanY.toFixed(2),
         r.errorM.toFixed(3),
@@ -394,6 +403,7 @@ export default function App() {
         r.avgRssi.toFixed(1),
         r.packets5s,
         r.activeCount,
+        r.ts,
         `"${r.rssiDetail}"`
       ].join(';')
     );

@@ -84,8 +84,29 @@ export default function KalmanSettingsPage({
       ? Math.hypot(receiver.x - receiver.rawX, receiver.y - receiver.rawY)
       : 0;
 
+  const [confirmModalOpen, setConfirmModalOpen] = useState(false);
+  const [draftX, setDraftX] = useState(1.0);
+  const [draftY, setDraftY] = useState(1.0);
+
   const currentPoint = benchPoints.find((p) => p.id === selectedPointId) || benchPoints[0];
   const currentPointCount = benchRows.filter((r) => r.pointId === currentPoint.id).length;
+
+  const handleStartButtonClick = () => {
+    if (benchRunning) {
+      onToggleBench();
+      return;
+    }
+    if (currentPointCount >= 10) return;
+    setDraftX(currentPoint.x);
+    setDraftY(currentPoint.y);
+    setConfirmModalOpen(true);
+  };
+
+  const handleConfirmStart = () => {
+    onUpdatePointCoord(currentPoint.id, { x: draftX, y: draftY });
+    setConfirmModalOpen(false);
+    onToggleBench({ x: draftX, y: draftY });
+  };
 
   const avgErrCm =
     benchRows.length > 0
@@ -195,7 +216,7 @@ export default function KalmanSettingsPage({
         {/* Baslat / Durdur + Excel Indir + Temizle */}
         <div className="mt-3 flex flex-wrap gap-2">
           <button
-            onClick={onToggleBench}
+            onClick={handleStartButtonClick}
             disabled={!benchRunning && currentPointCount >= 10}
             className={`flex items-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-bold transition ${
               benchRunning
@@ -231,6 +252,63 @@ export default function KalmanSettingsPage({
             <span>Kayıtları Temizle</span>
           </button>
         </div>
+
+        {/* Baslatmadan Once Gercek Konum Onay Penceresi */}
+        {confirmModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-sm rounded-2xl border border-cyan-500/40 bg-[#0b1224] p-4 shadow-2xl">
+              <h3 className="text-sm font-bold text-white">
+                {currentPoint.label} — Gerçek Konum Onayı
+              </h3>
+              <p className="mt-1 text-[11.5px] text-slate-400">
+                Ölçüme başlamadan önce şu an durduğun gerçek (X, Y) koordinatını gir veya onayla. Bu değer Excel dosyasının en başına <strong>Gercek_Konum</strong> olarak yazılacak.
+              </p>
+
+              <div className="mt-3 grid grid-cols-2 gap-2.5">
+                <label className="rounded-xl border border-cyan-500/40 bg-slate-950/90 px-3 py-2">
+                  <span className="block text-[10px] uppercase tracking-wider text-slate-400">
+                    Gerçek X (m)
+                  </span>
+                  <DecimalInput
+                    value={draftX}
+                    min={0}
+                    max={100}
+                    onCommit={setDraftX}
+                    className="mt-0.5 w-full bg-transparent font-mono text-base font-bold text-cyan-300 outline-none"
+                  />
+                </label>
+                <label className="rounded-xl border border-emerald-500/40 bg-slate-950/90 px-3 py-2">
+                  <span className="block text-[10px] uppercase tracking-wider text-slate-400">
+                    Gerçek Y (m)
+                  </span>
+                  <DecimalInput
+                    value={draftY}
+                    min={0}
+                    max={100}
+                    onCommit={setDraftY}
+                    className="mt-0.5 w-full bg-transparent font-mono text-base font-bold text-emerald-300 outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="mt-4 flex items-center justify-end gap-2">
+                <button
+                  onClick={() => setConfirmModalOpen(false)}
+                  className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white transition"
+                >
+                  İptal
+                </button>
+                <button
+                  onClick={handleConfirmStart}
+                  className="flex items-center gap-1.5 rounded-xl border border-emerald-500/50 bg-emerald-500/25 px-4 py-2 text-xs font-bold text-emerald-100 hover:bg-emerald-500/35 transition"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>Onayla &amp; Başlat (5 sn × 10)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Genel Ozet + Son Olcumler Tablosu */}
         {benchRows.length > 0 && (

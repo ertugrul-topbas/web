@@ -1,14 +1,61 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Sliders,
   Activity,
   Download,
-  Circle,
+  Play,
   Square,
   Trash2,
   Terminal,
-  RotateCcw
+  RotateCcw,
+  Timer,
+  CheckCircle2
 } from 'lucide-react';
+
+function DecimalInput({ value, min = 0, max = 100, onCommit, className = '' }) {
+  const [text, setText] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setText(String(value));
+  }, [value, focused]);
+
+  const handleChange = (e) => {
+    const raw = e.target.value;
+    if (!/^[0-9]*[.,]?[0-9]*$/.test(raw)) return;
+    setText(raw);
+    if (raw === '' || raw === '.' || raw === ',' || raw.endsWith('.') || raw.endsWith(',')) return;
+    const num = parseFloat(raw.replace(',', '.'));
+    if (Number.isFinite(num)) onCommit(Math.max(min, Math.min(max, num)));
+  };
+
+  const handleBlur = () => {
+    setFocused(false);
+    const num = parseFloat(text.replace(',', '.'));
+    if (Number.isFinite(num)) {
+      const clamped = Math.max(min, Math.min(max, num));
+      onCommit(clamped);
+      setText(String(clamped));
+    } else {
+      setText(String(value));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={text}
+      onFocus={(e) => {
+        setFocused(true);
+        e.target.select();
+      }}
+      onChange={handleChange}
+      onBlur={handleBlur}
+      className={className}
+    />
+  );
+}
 
 export default function KalmanSettingsPage({
   rfConfig,
@@ -19,11 +66,17 @@ export default function KalmanSettingsPage({
   showUncertainty,
   onToggleUncertainty,
   receiver,
-  isRecording,
-  recordCount,
-  onToggleRecord,
-  onExportCsv,
-  onClearRecords,
+  benchPoints,
+  selectedPointId,
+  onSelectPoint,
+  onUpdatePointCoord,
+  benchRows,
+  benchRunning,
+  benchCountdownSec,
+  benchWindowPackets,
+  onToggleBench,
+  onExportBenchCsv,
+  onClearBench,
   logs
 }) {
   const diffM =
@@ -31,8 +84,202 @@ export default function KalmanSettingsPage({
       ? Math.hypot(receiver.x - receiver.rawX, receiver.y - receiver.rawY)
       : 0;
 
+  const currentPoint = benchPoints.find((p) => p.id === selectedPointId) || benchPoints[0];
+  const currentPointCount = benchRows.filter((r) => r.pointId === currentPoint.id).length;
+
+  const avgErrCm =
+    benchRows.length > 0
+      ? benchRows.reduce((s, r) => s + r.errorCm, 0) / benchRows.length
+      : null;
+  const avgRssi =
+    benchRows.length > 0
+      ? benchRows.reduce((s, r) => s + r.avgRssi, 0) / benchRows.length
+      : null;
+  const avgPackets =
+    benchRows.length > 0
+      ? benchRows.reduce((s, r) => s + r.packets5s, 0) / benchRows.length
+      : null;
+
   return (
     <div className="mx-auto flex h-full w-full max-w-[1200px] flex-col gap-3 overflow-y-auto pb-4 pr-0.5">
+      {/* 0) 5 SN x 10 OLCUM — NOKTA BAZLI EXCEL KAYDEDICI */}
+      <div className="rounded-2xl border border-emerald-500/35 bg-slate-900/80 p-4 shadow-lg">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+              <Timer className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">Nokta Bazlı Ölçüm Kaydı (5 sn × 10 → Excel)</h2>
+              <p className="text-[11px] text-slate-400">
+                Her 5 saniyede bir Ort. RSSI, Konum Hatası (cm) ve Paket Sayısını kaydeder; 10 ölçümde otomatik durur
+              </p>
+            </div>
+          </div>
+          <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-emerald-300">
+            Toplam: {benchRows.length} / 50
+          </span>
+        </div>
+
+        {/* 5 Nokta Secici (N1..N5) */}
+        <div className="mt-3 grid grid-cols-5 gap-1.5">
+          {benchPoints.map((pt) => {
+            const cnt = benchRows.filter((r) => r.pointId === pt.id).length;
+            const isSel = pt.id === currentPoint.id;
+            const isDone = cnt >= 10;
+            return (
+              <button
+                key={pt.id}
+                disabled={benchRunning}
+                onClick={() => onSelectPoint(pt.id)}
+                className={`flex flex-col items-center justify-center rounded-xl border py-1.5 px-1 transition ${
+                  isSel
+                    ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
+                    : isDone
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                      : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
+                } disabled:opacity-60`}
+              >
+                <span className="flex items-center gap-1 text-xs font-bold">
+                  {isDone && <CheckCircle2 className="h-3 w-3 text-emerald-400" />}
+                  {pt.label}
+                </span>
+                <span className="font-mono text-[10px] opacity-80">{cnt}/10</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Secili Noktanin Gercek X / Y Koordinati */}
+        <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-1.5 focus-within:border-cyan-500/60">
+            <span className="block text-[9.5px] uppercase tracking-wider text-slate-400">
+              {currentPoint.label} Gerçek X (m)
+            </span>
+            <DecimalInput
+              value={currentPoint.x}
+              min={0}
+              max={100}
+              onCommit={(val) => onUpdatePointCoord(currentPoint.id, { x: val })}
+              className="w-full bg-transparent font-mono text-sm font-bold text-cyan-300 outline-none"
+            />
+          </label>
+          <label className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-1.5 focus-within:border-emerald-500/60">
+            <span className="block text-[9.5px] uppercase tracking-wider text-slate-400">
+              {currentPoint.label} Gerçek Y (m)
+            </span>
+            <DecimalInput
+              value={currentPoint.y}
+              min={0}
+              max={100}
+              onCommit={(val) => onUpdatePointCoord(currentPoint.id, { y: val })}
+              className="w-full bg-transparent font-mono text-sm font-bold text-emerald-300 outline-none"
+            />
+          </label>
+          <div className="rounded-xl border border-slate-800 bg-slate-950/75 px-3 py-1.5 text-center">
+            <span className="block text-[9.5px] uppercase text-slate-400">Durum / Sayaç</span>
+            <span className="font-mono text-xs font-bold text-amber-300">
+              {benchRunning
+                ? `${currentPointCount}/10 · ${benchCountdownSec} sn`
+                : currentPointCount >= 10
+                  ? '10/10 Tamam ✓'
+                  : `Hazır (${currentPointCount}/10)`}
+            </span>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-slate-950/75 px-3 py-1.5 text-center">
+            <span className="block text-[9.5px] uppercase text-slate-400">5 sn Paket</span>
+            <span className="font-mono text-sm font-bold text-violet-300">{benchWindowPackets}</span>
+          </div>
+        </div>
+
+        {/* Baslat / Durdur + Excel Indir + Temizle */}
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            onClick={onToggleBench}
+            disabled={!benchRunning && currentPointCount >= 10}
+            className={`flex items-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-bold transition ${
+              benchRunning
+                ? 'border-rose-500/60 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30'
+                : 'border-emerald-500/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-40'
+            }`}
+          >
+            {benchRunning ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            <span>
+              {benchRunning
+                ? 'Ölçümü Durdur'
+                : currentPointCount >= 10
+                  ? `${currentPoint.label} Tamamlandı`
+                  : `${currentPoint.label} Ölçümü Başlat (5 sn × 10)`}
+            </span>
+          </button>
+
+          <button
+            onClick={onExportBenchCsv}
+            disabled={benchRows.length === 0}
+            className="flex items-center gap-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 transition"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Excel (CSV) İndir</span>
+          </button>
+
+          <button
+            onClick={onClearBench}
+            disabled={benchRows.length === 0 && !benchRunning}
+            className="ml-auto flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-300 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40 transition"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Kayıtları Temizle</span>
+          </button>
+        </div>
+
+        {/* Genel Ozet + Son Olcumler Tablosu */}
+        {benchRows.length > 0 && (
+          <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-2.5">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 py-1.5 px-2">
+                <div className="text-[9.5px] uppercase text-slate-400">Ort. Konum Hatası</div>
+                <div className="font-mono text-xs font-bold text-amber-300">{avgErrCm.toFixed(1)} cm</div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 py-1.5 px-2">
+                <div className="text-[9.5px] uppercase text-slate-400">Ort. RSSI</div>
+                <div className="font-mono text-xs font-bold text-cyan-300">{avgRssi.toFixed(1)} dBm</div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 py-1.5 px-2">
+                <div className="text-[9.5px] uppercase text-slate-400">Ort. Paket / 5sn</div>
+                <div className="font-mono text-xs font-bold text-emerald-300">{avgPackets.toFixed(1)}</div>
+              </div>
+            </div>
+
+            <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-800/80 bg-[#050811]">
+              <table className="w-full text-left font-mono text-[10.5px]">
+                <thead className="sticky top-0 bg-slate-900 text-slate-400">
+                  <tr>
+                    <th className="px-2 py-1">Nokta</th>
+                    <th className="px-2 py-1">#</th>
+                    <th className="px-2 py-1">Ölçülen (X,Y)</th>
+                    <th className="px-2 py-1">Hata</th>
+                    <th className="px-2 py-1">Ort. RSSI</th>
+                    <th className="px-2 py-1">Paket</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                  {benchRows.slice(-10).reverse().map((r, idx) => (
+                    <tr key={`${r.ts}-${idx}`}>
+                      <td className="px-2 py-1 text-cyan-300 font-semibold">{r.pointLabel}</td>
+                      <td className="px-2 py-1">{r.sampleNo}/10</td>
+                      <td className="px-2 py-1">({r.kalmanX.toFixed(2)}, {r.kalmanY.toFixed(2)})</td>
+                      <td className="px-2 py-1 text-amber-300">{r.errorCm.toFixed(1)} cm</td>
+                      <td className="px-2 py-1">{r.avgRssi.toFixed(1)} dBm</td>
+                      <td className="px-2 py-1 text-emerald-300">{r.packets5s}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* 1) 2D KONUM-HIZ KALMAN FILTRESI KONTROLU */}
       <div className="rounded-2xl border border-cyan-500/25 bg-slate-900/75 p-4 shadow-lg">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -198,53 +445,6 @@ export default function KalmanSettingsPage({
               className="mt-2 w-full accent-violet-400"
             />
           </div>
-        </div>
-      </div>
-
-      {/* 3) VERI KAYDI & CSV DISA AKTARMA (RAPOR GRAFIKLERI ICIN) */}
-      <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold text-white">Ölçüm Kaydı & CSV Dışa Aktarma</h2>
-            <p className="text-[11px] text-slate-400">
-              Ham (raw_x, raw_y) + 2D Kalman (kalman_x, kalman_y) + hız + pil verilerini rapor grafiği için kaydeder
-            </p>
-          </div>
-          <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-cyan-300">
-            {recordCount} Satır
-          </span>
-        </div>
-
-        <div className="mt-3 flex flex-wrap gap-2">
-          <button
-            onClick={onToggleRecord}
-            className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
-              isRecording
-                ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
-                : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-            }`}
-          >
-            {isRecording ? <Square className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5 fill-current" />}
-            <span>{isRecording ? 'Kaydı Durdur' : 'Kaydı Başlat'}</span>
-          </button>
-
-          <button
-            onClick={onExportCsv}
-            disabled={recordCount === 0}
-            className="flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 transition"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>CSV İndir</span>
-          </button>
-
-          <button
-            onClick={onClearRecords}
-            disabled={recordCount === 0}
-            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-300 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-40 transition"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>Temizle</span>
-          </button>
         </div>
       </div>
 

@@ -39,8 +39,17 @@ const STORAGE_KEYS = {
   floorPlan: 'tubitak_ble_floorplan_v1',
   fingerprints: 'tubitak_ble_fingerprints_v1',
   mlpModel: 'tubitak_ble_mlp_v1',
-  positioningMode: 'tubitak_ble_pos_mode_v1'
+  positioningMode: 'tubitak_ble_pos_mode_v1',
+  benchPoints: 'tubitak_ble_bench_points_v1'
 };
+
+const DEFAULT_BENCH_POINTS = [
+  { id: 1, label: 'N1', x: 1.0, y: 1.0 },
+  { id: 2, label: 'N2', x: 2.0, y: 1.5 },
+  { id: 3, label: 'N3', x: 3.0, y: 1.0 },
+  { id: 4, label: 'N4', x: 1.0, y: 2.0 },
+  { id: 5, label: 'N5', x: 3.0, y: 2.0 }
+];
 
 function loadJson(key, fallback) {
   try {
@@ -145,11 +154,29 @@ export default function App() {
   });
   const [logs, setLogs] = useState([]);
 
-  // CSV Kayit Durumu
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordCount, setRecordCount] = useState(0);
-  const recordsRef = useRef([]);
-  const isRecordingRef = useRef(false);
+  // 5 sn x 10 Olcum — Nokta Bazli Excel Kaydedici Durumu
+  const [benchPoints, setBenchPoints] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.benchPoints);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return Array.isArray(parsed) && parsed.length === 5 ? parsed : DEFAULT_BENCH_POINTS;
+    } catch {
+      return DEFAULT_BENCH_POINTS;
+    }
+  });
+  const [selectedPointId, setSelectedPointId] = useState(1);
+  const [benchRows, setBenchRows] = useState([]);
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchCountdownSec, setBenchCountdownSec] = useState(5);
+  const [benchWindowPackets, setBenchWindowPackets] = useState(0);
+
+  const benchRunningRef = useRef(false);
+  const benchWindowPacketsRef = useRef(0);
+  const benchRowsRef = useRef([]);
+  const benchPointsRef = useRef(benchPoints);
+  const selectedPointIdRef = useRef(selectedPointId);
+  const receiverRef = useRef(receiver);
+  const liveTelemetryRef = useRef(liveTelemetry);
 
   const webSerialPortRef = useRef(null);
   const bleScanRef = useRef(null);
@@ -225,45 +252,168 @@ export default function App() {
   }, [floorPlan]);
 
   useEffect(() => {
-    isRecordingRef.current = isRecording;
-  }, [isRecording]);
+    benchRunningRef.current = benchRunning;
+  }, [benchRunning]);
 
-  const appendRecord = (recObj, beaconsSnapshot) => {
-    if (!isRecordingRef.current || !recObj?.valid) return;
-    const batSummary = Object.values(beaconsSnapshot || {})
-      .filter((b) => b.batteryPercent != null)
-      .map((b) => `B${String(b.id).padStart(2, '0')}:${b.batteryPercent}%`)
-      .join('|');
+  useEffect(() => {
+    benchRowsRef.current = benchRows;
+  }, [benchRows]);
 
-    recordsRef.current.push({
-      ts: new Date().toISOString(),
-      rawX: (recObj.rawX ?? recObj.x).toFixed(3),
-      rawY: (recObj.rawY ?? recObj.y).toFixed(3),
-      kalmanX: recObj.x.toFixed(3),
-      kalmanY: recObj.y.toFixed(3),
-      vx: (recObj.vx ?? 0).toFixed(3),
-      vy: (recObj.vy ?? 0).toFixed(3),
-      speed: (recObj.speed ?? 0).toFixed(3),
-      uncertainty: (recObj.uncertainty ?? 0).toFixed(3),
-      activeCount: recObj.activeCount ?? 0,
-      batteries: batSummary
-    });
-    setRecordCount(recordsRef.current.length);
+  useEffect(() => {
+    benchPointsRef.current = benchPoints;
+    try {
+      localStorage.setItem(STORAGE_KEYS.benchPoints, JSON.stringify(benchPoints));
+    } catch {
+      // ignore
+    }
+  }, [benchPoints]);
+
+  useEffect(() => {
+    selectedPointIdRef.current = selectedPointId;
+  }, [selectedPointId]);
+
+  useEffect(() => {
+    receiverRef.current = receiver;
+  }, [receiver]);
+
+  useEffect(() => {
+    liveTelemetryRef.current = liveTelemetry;
+  }, [liveTelemetry]);
+
+  const bumpBenchPackets = (count = 1) => {
+    if (!benchRunningRef.current) return;
+    benchWindowPacketsRef.current += Math.max(1, Number(count) || 1);
+    setBenchWindowPackets(benchWindowPacketsRef.current);
   };
 
-  const handleExportCsv = () => {
-    if (recordsRef.current.length === 0) return;
-    const header = 'timestamp,raw_x,raw_y,kalman_x,kalman_y,vx,vy,speed_ms,uncertainty_m,active_beacons,batteries';
-    const rows = recordsRef.current.map((r) =>
-      [r.ts, r.rawX, r.rawY, r.kalmanX, r.kalmanY, r.vx, r.vy, r.speed, r.uncertainty, r.activeCount, `"${r.batteries}"`].join(',')
+  // Her 5 saniyede bir otomatik 1 olcum al (secili nokta icin 10 olcumde otomatik dur)
+  useEffect(() => {
+    if (!benchRunning) {
+      setBenchCountdownSec(5);
+      return;
+    }
+
+    benchWindowPacketsRef.current = 0;
+    setBenchWindowPackets(0);
+    let secsLeft = 5;
+    setBenchCountdownSec(5);
+
+    const timer = setInterval(() => {
+      secsLeft -= 1;
+      if (secsLeft > 0) {
+        setBenchCountdownSec(secsLeft);
+        return;
+      }
+
+      // 5 saniye doldu -> olcumu kaydet
+      const pt =
+        benchPointsRef.current.find((p) => p.id === selectedPointIdRef.current) ||
+        benchPointsRef.current[0];
+      const existingForPt = benchRowsRef.current.filter((r) => r.pointId === pt.id).length;
+      const nextNo = existingForPt + 1;
+
+      const rec = receiverRef.current;
+      const now = Date.now();
+      const activeList = Object.values(liveTelemetryRef.current || {}).filter(
+        (b) => b.enabled && Number.isFinite(b.rssi) && b.lastSeen && now - b.lastSeen <= 8500
+      );
+      const avgRssi =
+        activeList.length > 0
+          ? activeList.reduce((s, b) => s + b.rssi, 0) / activeList.length
+          : -100;
+      const rssiDetail = activeList
+        .map((b) => `B${String(b.id).padStart(2, '0')}:${b.rssi.toFixed(1)}`)
+        .join(' | ');
+
+      const errorM = Math.hypot(rec.x - pt.x, rec.y - pt.y);
+      const errorCm = errorM * 100;
+      const pkts = benchWindowPacketsRef.current;
+      benchWindowPacketsRef.current = 0;
+      setBenchWindowPackets(0);
+
+      const newRow = {
+        ts: new Date().toLocaleTimeString('tr-TR'),
+        pointId: pt.id,
+        pointLabel: pt.label,
+        sampleNo: nextNo,
+        trueX: pt.x,
+        trueY: pt.y,
+        kalmanX: rec.x,
+        kalmanY: rec.y,
+        errorM,
+        errorCm,
+        avgRssi,
+        packets5s: pkts,
+        activeCount: activeList.length,
+        rssiDetail
+      };
+
+      setBenchRows((prev) => [...prev, newRow]);
+
+      if (nextNo >= 10) {
+        setBenchRunning(false);
+        setBenchCountdownSec(5);
+      } else {
+        secsLeft = 5;
+        setBenchCountdownSec(5);
+      }
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [benchRunning]);
+
+  const handleToggleBench = () => {
+    if (benchRunning) {
+      setBenchRunning(false);
+      return;
+    }
+    const existing = benchRows.filter((r) => r.pointId === selectedPointId).length;
+    if (existing >= 10) return;
+    setBenchRunning(true);
+  };
+
+  const handleUpdatePointCoord = (ptId, patch) => {
+    setBenchPoints((prev) => prev.map((p) => (p.id === ptId ? { ...p, ...patch } : p)));
+  };
+
+  const handleExportBenchCsv = () => {
+    if (benchRows.length === 0) return;
+    const header =
+      'Zaman;Nokta;Olcum_No;Gercek_X_m;Gercek_Y_m;Kalman_X_m;Kalman_Y_m;Konum_Hatasi_m;Konum_Hatasi_cm;Ort_RSSI_dBm;Paket_Sayisi_5sn;Aktif_Beacon;Beacon_RSSI_Detay';
+    const rows = benchRows.map((r) =>
+      [
+        r.ts,
+        r.pointLabel,
+        r.sampleNo,
+        r.trueX.toFixed(2),
+        r.trueY.toFixed(2),
+        r.kalmanX.toFixed(2),
+        r.kalmanY.toFixed(2),
+        r.errorM.toFixed(3),
+        r.errorCm.toFixed(1),
+        r.avgRssi.toFixed(1),
+        r.packets5s,
+        r.activeCount,
+        `"${r.rssiDetail}"`
+      ].join(';')
     );
-    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const bom = '\uFEFF';
+    const blob = new Blob([bom + [header, ...rows].join('\r\n')], {
+      type: 'text/csv;charset=utf-8;'
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `tubitak_kalman_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
+    a.download = `tubitak_anten_olcum_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleClearBench = () => {
+    setBenchRunning(false);
+    setBenchRows([]);
+    benchWindowPacketsRef.current = 0;
+    setBenchWindowPackets(0);
   };
 
   // Secili konum motoruna gore (Klasik / WKNN / MLP / Hibrit) canli alici konumunu hesapla
@@ -334,7 +484,6 @@ export default function App() {
       valid
     };
     setReceiver(nextRec);
-    appendRecord(nextRec, beaconsSnapshot);
   };
 
   // 1) WebSocket Koprusu (Yerel ag / PC USB alici)
@@ -478,12 +627,12 @@ export default function App() {
         }
 
         if (foundId >= 1 && foundId <= 10 && typeof event.rssi === 'number') {
+          bumpBenchPackets(1);
           const res = engineRef.current.ingestReading(foundId, event.rssi, battery);
           if (res) {
             const finalRec = resolveReceiverPosition(res);
             setLiveTelemetry(res.beacons);
             setReceiver(finalRec);
-            appendRecord(finalRec, res.beacons);
 
             const b = res.beacons[foundId];
             if (b) {
@@ -560,10 +709,10 @@ export default function App() {
       });
 
       if (lastRes) {
+        bumpBenchPackets(enabledBeacons.length);
         const finalRec = resolveReceiverPosition(lastRes);
         setLiveTelemetry(lastRes.beacons);
         setReceiver(finalRec);
-        appendRecord(finalRec, lastRes.beacons);
         setLogs((prev) => [
           ...prev.slice(-26),
           {
@@ -610,21 +759,22 @@ export default function App() {
           setLogs((prev) => [...prev.slice(-35), { ts: now, text: line }]);
 
           const bm = line.match(
-            /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?/i
+            /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?(?:\s*\|\s*Paket:\s*(\d+))?/i
           );
           if (bm) {
             const id = parseInt(bm[1], 10);
             const hasBattery = bm[7] !== undefined && bm[8] !== undefined;
+            const pkts = bm[9] !== undefined ? parseInt(bm[9], 10) : 1;
             const rssi = parseFloat(bm[2]);
             const bat = hasBattery
               ? { percent: parseInt(bm[7], 10), voltage: parseFloat(bm[8]) }
               : null;
+            bumpBenchPackets(pkts);
             const res = engineRef.current.ingestReading(id, rssi, bat);
             if (res) {
               const finalRec = resolveReceiverPosition(res);
               setLiveTelemetry(res.beacons);
               setReceiver(finalRec);
-              appendRecord(finalRec, res.beacons);
             }
           }
         }
@@ -1168,7 +1318,7 @@ export default function App() {
           />
         )}
 
-        {/* SAYFA 3: 2D KALMAN, RF KALIBRASYON & CSV KAYIT */}
+        {/* SAYFA 4: 2D KALMAN, RF KALIBRASYON & 5 SN x 10 OLCUM */}
         {activePage === 'settings' && (
           <KalmanSettingsPage
             rfConfig={rfConfig}
@@ -1179,14 +1329,17 @@ export default function App() {
             showUncertainty={showUncertainty}
             onToggleUncertainty={() => setShowUncertainty((v) => !v)}
             receiver={receiver}
-            isRecording={isRecording}
-            recordCount={recordCount}
-            onToggleRecord={() => setIsRecording((v) => !v)}
-            onExportCsv={handleExportCsv}
-            onClearRecords={() => {
-              recordsRef.current = [];
-              setRecordCount(0);
-            }}
+            benchPoints={benchPoints}
+            selectedPointId={selectedPointId}
+            onSelectPoint={setSelectedPointId}
+            onUpdatePointCoord={handleUpdatePointCoord}
+            benchRows={benchRows}
+            benchRunning={benchRunning}
+            benchCountdownSec={benchCountdownSec}
+            benchWindowPackets={benchWindowPackets}
+            onToggleBench={handleToggleBench}
+            onExportBenchCsv={handleExportBenchCsv}
+            onClearBench={handleClearBench}
             logs={logs}
           />
         )}

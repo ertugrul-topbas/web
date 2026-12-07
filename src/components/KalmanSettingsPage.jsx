@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sliders,
   Activity,
@@ -9,7 +9,9 @@ import {
   Terminal,
   RotateCcw,
   Timer,
-  CheckCircle2
+  CheckCircle2,
+  Wand2,
+  Radio
 } from 'lucide-react';
 
 function DecimalInput({ value, min = 0, max = 100, onCommit, className = '' }) {
@@ -65,6 +67,7 @@ export default function KalmanSettingsPage({
   onToggleRawMarker,
   showUncertainty,
   onToggleUncertainty,
+  beacons = [],
   receiver,
   benchPoints,
   selectedPointId,
@@ -87,6 +90,85 @@ export default function KalmanSettingsPage({
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
   const [draftX, setDraftX] = useState(1.0);
   const [draftY, setDraftY] = useState(1.0);
+
+  // Otomatik 2 Noktali RF Kalibrasyon Sihirbazi Durumu
+  const [calBeaconId, setCalBeaconId] = useState(() => beacons[0]?.id || 1);
+  const [calDist1, setCalDist1] = useState(1.0);
+  const [calDist2, setCalDist2] = useState(3.0);
+  const [calRssi1, setCalRssi1] = useState(null);
+  const [calRssi2, setCalRssi2] = useState(null);
+  const [calSamplingStep, setCalSamplingStep] = useState(null); // 1 | 2 | null
+  const [calProgress, setCalProgress] = useState(0);
+  const [calMsg, setCalMsg] = useState(null);
+  const beaconsRef = useRef(beacons);
+
+  useEffect(() => {
+    beaconsRef.current = beacons;
+  }, [beacons]);
+
+  const calBeacon = beacons.find((b) => b.id === calBeaconId) || beacons[0];
+
+  const applyCalibration = (r1, r2, d1, d2) => {
+    if (r1 == null || r2 == null || d2 <= d1 + 0.2) return;
+    const rawN = (r1 - r2) / (10 * Math.log10(d2 / d1));
+    const nClamped = Number(Math.max(1.5, Math.min(4.0, rawN)).toFixed(2));
+    const rawTx1m = r1 + 10 * nClamped * Math.log10(d1);
+    const txClamped = Number(Math.max(-95, Math.min(-50, rawTx1m)).toFixed(1));
+    onChangeRfConfig({ txPower1m: txClamped, pathLossN: nClamped });
+    setCalMsg(
+      `Otomatik kalibrasyon uygulandı! TxPower@1m = ${txClamped.toFixed(1)} dBm, PathLoss n = ${nClamped.toFixed(2)}`
+    );
+  };
+
+  const startCalMeasure = (step) => {
+    setCalMsg(null);
+    const targetB = beaconsRef.current.find((b) => b.id === calBeaconId);
+    if (!targetB || !targetB.active || !Number.isFinite(targetB.rssi)) {
+      setCalMsg(`B${String(calBeaconId).padStart(2, '0')} şu an aktif değil. Önce BLE taramayı açıp sinyali görün.`);
+      return;
+    }
+
+    setCalSamplingStep(step);
+    setCalProgress(0);
+    const samples = [];
+    const durationMs = 5000;
+    const startedAt = Date.now();
+
+    const readNow = () => {
+      const b = beaconsRef.current.find((item) => item.id === calBeaconId);
+      if (b && b.active && Number.isFinite(b.rssi)) samples.push(b.rssi);
+    };
+    readNow();
+
+    const timer = setInterval(() => {
+      readNow();
+      const elapsed = Date.now() - startedAt;
+      setCalProgress(Math.min(100, Math.round((elapsed / durationMs) * 100)));
+      if (elapsed >= durationMs) {
+        clearInterval(timer);
+        setCalSamplingStep(null);
+        if (samples.length === 0) {
+          setCalMsg('Ölçüm sırasında sinyal yakalanamadı.');
+          return;
+        }
+        // Uç %15 degerleri atip ortalama al (trimmed mean)
+        const sorted = [...samples].sort((a, b) => a - b);
+        const trim = Math.floor(sorted.length * 0.15);
+        const core = sorted.slice(trim, Math.max(trim + 1, sorted.length - trim));
+        const meanRssi = Number((core.reduce((s, v) => s + v, 0) / core.length).toFixed(1));
+
+        if (step === 1) {
+          setCalRssi1(meanRssi);
+          if (calRssi2 != null) applyCalibration(meanRssi, calRssi2, calDist1, calDist2);
+          else setCalMsg(`1. nokta (${calDist1} m) ölçüldü: ${meanRssi} dBm. Şimdi ${calDist2} m mesafeye geçip 2. noktayı ölçün.`);
+        } else {
+          setCalRssi2(meanRssi);
+          if (calRssi1 != null) applyCalibration(calRssi1, meanRssi, calDist1, calDist2);
+          else setCalMsg(`2. nokta (${calDist2} m) ölçüldü: ${meanRssi} dBm. Şimdi ${calDist1} m mesafeyi ölçün.`);
+        }
+      }
+    }, 250);
+  };
 
   const currentPoint = benchPoints.find((p) => p.id === selectedPointId) || benchPoints[0];
   const currentPointCount = benchRows.filter((r) => r.pointId === currentPoint.id).length;
@@ -484,13 +566,132 @@ export default function KalmanSettingsPage({
         </div>
       </div>
 
-      {/* 2) RF KALIBRASYON & 1D RSSI KALMAN */}
-      <div className="rounded-2xl border border-slate-800/80 bg-slate-900/70 p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Sliders className="h-4 w-4 text-violet-400" />
-          <h2 className="text-sm font-bold text-white">RF Mesafe Kalibrasyonu (Log-Distance Modeli)</h2>
+      {/* 2) OTOMATIK 2 NOKTALI RF KALIBRASYON + INCE AYAR SURGULERI */}
+      <div className="rounded-2xl border border-violet-500/30 bg-slate-900/75 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-500/15 text-violet-300">
+              <Wand2 className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">Otomatik 2 Noktalı RF Kalibrasyon</h2>
+              <p className="text-[11px] text-slate-400">
+                Referans beacon seç → 2 farklı mesafede 5 sn ölç → TxPower@1m ve PathLoss n otomatik hesaplansın
+              </p>
+            </div>
+          </div>
+          {calBeacon && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+              <Radio className="h-3 w-3 text-emerald-400" />
+              B{String(calBeacon.id).padStart(2, '0')}:{' '}
+              {calBeacon.active && calBeacon.rssi != null ? `${calBeacon.rssi.toFixed(1)} dBm` : 'Pasif'}
+            </span>
+          )}
         </div>
 
+        {/* Beacon secici */}
+        {beacons.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-slate-400 mr-1">Referans Beacon:</span>
+            {beacons.map((b) => (
+              <button
+                key={b.id}
+                disabled={calSamplingStep !== null}
+                onClick={() => {
+                  setCalBeaconId(b.id);
+                  setCalRssi1(null);
+                  setCalRssi2(null);
+                  setCalMsg(null);
+                }}
+                className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
+                  calBeaconId === b.id
+                    ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
+                    : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                B{String(b.id).padStart(2, '0')}
+                {b.active ? ' ●' : ''}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* 2 Mesafe Olcum Kartlari */}
+        <div className="mb-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                <span>1. Mesafe (m):</span>
+                <DecimalInput
+                  value={calDist1}
+                  min={0.5}
+                  max={10}
+                  onCommit={setCalDist1}
+                  className="w-14 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-center font-mono text-xs font-bold text-cyan-300 outline-none focus:border-cyan-400"
+                />
+              </label>
+              <span className="font-mono text-xs font-bold text-cyan-300">
+                {calRssi1 != null ? `${calRssi1} dBm ✓` : 'Ölçülmedi'}
+              </span>
+            </div>
+            <button
+              onClick={() => startCalMeasure(1)}
+              disabled={calSamplingStep !== null}
+              className="mt-2 relative w-full overflow-hidden rounded-lg border border-cyan-500/45 bg-cyan-500/15 py-1.5 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-60 transition"
+            >
+              {calSamplingStep === 1 && (
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-0 bg-cyan-500/35 transition-all"
+                  style={{ width: `${calProgress}%` }}
+                />
+              )}
+              <span className="relative">
+                {calSamplingStep === 1 ? `Ölçülüyor... %${calProgress}` : `${calDist1} m'de 5 sn Ölç`}
+              </span>
+            </button>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                <span>2. Mesafe (m):</span>
+                <DecimalInput
+                  value={calDist2}
+                  min={1.0}
+                  max={25}
+                  onCommit={setCalDist2}
+                  className="w-14 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-center font-mono text-xs font-bold text-violet-300 outline-none focus:border-violet-400"
+                />
+              </label>
+              <span className="font-mono text-xs font-bold text-violet-300">
+                {calRssi2 != null ? `${calRssi2} dBm ✓` : 'Ölçülmedi'}
+              </span>
+            </div>
+            <button
+              onClick={() => startCalMeasure(2)}
+              disabled={calSamplingStep !== null}
+              className="mt-2 relative w-full overflow-hidden rounded-lg border border-violet-500/45 bg-violet-500/15 py-1.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/25 disabled:opacity-60 transition"
+            >
+              {calSamplingStep === 2 && (
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-0 bg-violet-500/35 transition-all"
+                  style={{ width: `${calProgress}%` }}
+                />
+              )}
+              <span className="relative">
+                {calSamplingStep === 2 ? `Ölçülüyor... %${calProgress}` : `${calDist2} m'de 5 sn Ölç`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {calMsg && (
+          <div className="mb-3 rounded-xl border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
+            {calMsg}
+          </div>
+        )}
+
+        {/* İnce Ayar Sürgüleri (Otomatik Kalibrasyon Sonucunu Canlı Gösterir) */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
             <div className="flex items-center justify-between text-xs">

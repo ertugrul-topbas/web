@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 
 function getSignalColor(rssi) {
   if (rssi === null || rssi === undefined) return '#64748b';
@@ -14,6 +15,7 @@ export default function CartesianMap({
   room = { maxX: 4.0, maxY: 3.0 },
   floorPlan = null,
   fingerprints = [],
+  plannedPoints = [],
   pickTarget = null,
   onMapPick = null,
   showCircles,
@@ -24,6 +26,9 @@ export default function CartesianMap({
   onSelectBeacon
 }) {
   const svgRef = useRef(null);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const dragRef = useRef({ active: false, startClientX: 0, startClientY: 0, startPanX: 0, startPanY: 0, moved: false });
   const bounds = useMemo(() => {
     let maxX = Math.max(1.0, Number(room?.maxX) || 4.0);
     let maxY = Math.max(1.0, Number(room?.maxY) || 3.0);
@@ -55,7 +60,84 @@ export default function CartesianMap({
   const toSvgX = (x) => originX + (x - bounds.minX) * scale;
   const toSvgY = (y) => originY - (y - bounds.minY) * scale;
 
+  const clampPan = (nextX, nextY, nextZoom) => {
+    const viewW = vbWidth / nextZoom;
+    const viewH = vbHeight / nextZoom;
+    const maxPanX = Math.max(0, (vbWidth - viewW) / 2 + 40);
+    const maxPanY = Math.max(0, (vbHeight - viewH) / 2 + 40);
+    return {
+      x: Math.max(-maxPanX, Math.min(maxPanX, nextX)),
+      y: Math.max(-maxPanY, Math.min(maxPanY, nextY))
+    };
+  };
+
+  const applyZoom = (factor) => {
+    setZoom((prev) => {
+      const next = Math.max(1, Math.min(5, Number((prev * factor).toFixed(2))));
+      if (next <= 1.01) {
+        setPan({ x: 0, y: 0 });
+        return 1;
+      }
+      setPan((p) => clampPan(p.x, p.y, next));
+      return next;
+    });
+  };
+
+  const resetView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const handleWheel = (e) => {
+    if (!e.ctrlKey && Math.abs(e.deltaY) < 1) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    applyZoom(factor);
+  };
+
+  const handlePointerDown = (e) => {
+    if (zoom <= 1.01 || e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startPanX: pan.x,
+      startPanY: pan.y,
+      moved: false
+    };
+  };
+
+  const handlePointerMove = (e) => {
+    const d = dragRef.current;
+    if (!d.active || !svgRef.current) return;
+    const dxPx = e.clientX - d.startClientX;
+    const dyPx = e.clientY - d.startClientY;
+    if (Math.hypot(dxPx, dyPx) > 4) d.moved = true;
+
+    const rect = svgRef.current.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const viewW = vbWidth / zoom;
+    const viewH = vbHeight / zoom;
+    const scaleX = viewW / rect.width;
+    const scaleY = viewH / rect.height;
+
+    const nextPan = clampPan(
+      d.startPanX - dxPx * scaleX,
+      d.startPanY - dyPx * scaleY,
+      zoom
+    );
+    setPan(nextPan);
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current.active = false;
+  };
+
   const handleSvgClick = (e) => {
+    if (dragRef.current.moved) {
+      dragRef.current.moved = false;
+      return;
+    }
     if (!onMapPick || !svgRef.current) return;
     const svg = svgRef.current;
     const ctm = svg.getScreenCTM();
@@ -69,10 +151,17 @@ export default function CartesianMap({
     onMapPick(Number(xM.toFixed(2)), Number(yM.toFixed(2)));
   };
 
-  // 60 FPS yumusak interpolasyon + Bullet-Trace (fade-in / fade-out) kuyrugu
+  const viewW = vbWidth / zoom;
+  const viewH = vbHeight / zoom;
+  const viewX = (vbWidth - viewW) / 2 + pan.x;
+  const viewY = (vbHeight - viewH) / 2 + pan.y;
+
+  // On-demand 60 FPS yumusak interpolasyon + Bullet-Trace (hareket durunca otomatik uyur -> 0% bosta CPU)
   const targetRef = useRef({ x: receiver.x, y: receiver.y });
   const currentRef = useRef({ x: receiver.x, y: receiver.y, heading: 0 });
   const trailRef = useRef([]);
+  const rafIdRef = useRef(null);
+  const lastTimeRef = useRef(0);
   const [renderState, setRenderState] = useState({
     x: receiver.x,
     y: receiver.y,
@@ -84,20 +173,14 @@ export default function CartesianMap({
 
   useEffect(() => {
     targetRef.current = { x: receiver.x, y: receiver.y };
-  }, [receiver.x, receiver.y]);
-
-  useEffect(() => {
-    let rafId;
-    let lastTime = performance.now();
 
     const tick = (now) => {
-      const dt = Math.min((now - lastTime) / 1000, 0.05);
-      lastTime = now;
+      const dt = lastTimeRef.current ? Math.min((now - lastTimeRef.current) / 1000, 0.05) : 0.016;
+      lastTimeRef.current = now;
 
       const cur = currentRef.current;
       const tgt = targetRef.current;
 
-      // Ustelsel yumusak gecis
       const smoothFactor = 1 - Math.exp(-5.0 * dt);
       const nextX = cur.x + (tgt.x - cur.x) * smoothFactor;
       const nextY = cur.y + (tgt.y - cur.y) * smoothFactor;
@@ -113,31 +196,93 @@ export default function CartesianMap({
       cur.x = nextX;
       cur.y = nextY;
 
-      // Bullet-trace zaman damgali iz tamponu (1.1 sn icinde yumusakca fade-out)
       const maxAgeMs = 1100;
-      trailRef.current.push({ x: nextX, y: nextY, t: now });
+      const distToTarget = Math.hypot(tgt.x - nextX, tgt.y - nextY);
+      if (distToTarget > 0.002 || speed > 0.02) {
+        trailRef.current.push({ x: nextX, y: nextY, t: now });
+      }
       while (
         trailRef.current.length > 36 ||
-        (trailRef.current.length > 1 && now - trailRef.current[0].t > maxAgeMs)
+        (trailRef.current.length > 0 && now - trailRef.current[0].t > maxAgeMs)
       ) {
         trailRef.current.shift();
       }
 
+      const settled = distToTarget <= 0.002 && trailRef.current.length === 0;
       setRenderState({
-        x: nextX,
-        y: nextY,
-        speed,
+        x: settled ? tgt.x : nextX,
+        y: settled ? tgt.y : nextY,
+        speed: settled ? 0 : speed,
         heading: cur.heading,
         now,
         trail: [...trailRef.current]
       });
 
-      rafId = requestAnimationFrame(tick);
+      if (settled) {
+        cur.x = tgt.x;
+        cur.y = tgt.y;
+        rafIdRef.current = null;
+        lastTimeRef.current = 0;
+        return;
+      }
+
+      rafIdRef.current = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    if (!rafIdRef.current) {
+      lastTimeRef.current = performance.now();
+      rafIdRef.current = requestAnimationFrame(tick);
+    }
+  }, [receiver.x, receiver.y]);
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+    };
   }, []);
+
+  // AutoCAD DXF cizgilerini tek bir SVG <path> icinde birlestirip memoize et (buyuk DXF'lerde cok hizli!)
+  const dxfLayer = useMemo(() => {
+    if (floorPlan?.type !== 'dxf') return null;
+    const f = floorPlan.factor ?? 1;
+    const segs = floorPlan.segments || [];
+    const pathD = segs
+      .map(([x1, y1, x2, y2]) => {
+        const sx1 = (originX + (x1 * f - bounds.minX) * scale).toFixed(1);
+        const sy1 = (originY - (y1 * f - bounds.minY) * scale).toFixed(1);
+        const sx2 = (originX + (x2 * f - bounds.minX) * scale).toFixed(1);
+        const sy2 = (originY - (y2 * f - bounds.minY) * scale).toFixed(1);
+        return `M${sx1} ${sy1}L${sx2} ${sy2}`;
+      })
+      .join('');
+
+    const circles = (floorPlan.circles || []).map(([cx, cy, r], idx) => (
+      <circle
+        key={`dxf-c-${idx}`}
+        cx={originX + (cx * f - bounds.minX) * scale}
+        cy={originY - (cy * f - bounds.minY) * scale}
+        r={Math.max(0.5, r * f * scale)}
+        fill="none"
+        stroke="#7dd3fc"
+        strokeWidth="1.6"
+      />
+    ));
+
+    return (
+      <g opacity={floorPlan.opacity ?? 0.8}>
+        {pathD && (
+          <path
+            d={pathD}
+            fill="none"
+            stroke="#7dd3fc"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+          />
+        )}
+        {circles}
+      </g>
+    );
+  }, [floorPlan, originX, originY, bounds.minX, bounds.minY, scale]);
 
   const xStep = bounds.maxX > 24 ? 5.0 : bounds.maxX > 12 ? 2.0 : bounds.maxX > 6 ? 1.0 : 0.5;
   const xTicks = [];
@@ -192,11 +337,52 @@ export default function CartesianMap({
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(14,165,233,0.08),transparent_68%)]" />
 
       <div className="relative flex flex-1 items-center justify-center p-1 sm:p-2 min-h-0">
+        {/* Harita Zoom Kontrolleri */}
+        <div className="absolute right-2.5 top-2.5 z-10 flex items-center gap-1 rounded-xl border border-slate-700/80 bg-slate-950/85 p-1 backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => applyZoom(1.25)}
+            className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-cyan-300 transition"
+            title="Yakınlaştır"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+          <span className="min-w-[38px] text-center font-mono text-[10.5px] font-semibold text-slate-300">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => applyZoom(1 / 1.25)}
+            disabled={zoom <= 1.01}
+            className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-cyan-300 disabled:opacity-35 transition"
+            title="Uzaklaştır"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          {zoom > 1.01 && (
+            <button
+              type="button"
+              onClick={resetView}
+              className="rounded-lg p-1.5 text-cyan-300 hover:bg-slate-800 transition"
+              title="Görünümü Sıfırla"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
         <svg
           ref={svgRef}
           onClick={handleSvgClick}
-          viewBox={`0 0 ${vbWidth} ${vbHeight}`}
-          className={`w-full h-full select-none ${onMapPick ? 'cursor-crosshair' : ''}`}
+          onWheel={handleWheel}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerLeave={handlePointerUp}
+          viewBox={`${viewX.toFixed(2)} ${viewY.toFixed(2)} ${viewW.toFixed(2)} ${viewH.toFixed(2)}`}
+          className={`w-full h-full select-none ${
+            zoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : onMapPick ? 'cursor-crosshair' : ''
+          }`}
           preserveAspectRatio="xMidYMid meet"
         >
           <defs>
@@ -339,36 +525,32 @@ export default function CartesianMap({
             +Y
           </text>
 
-          {/* AutoCAD DXF Kat Plani (Vektorel Duvar / Cizgi / Cemberler) */}
-          {floorPlan?.type === 'dxf' && (
-            <g opacity={floorPlan.opacity ?? 0.8}>
-              {(floorPlan.segments || []).map(([x1, y1, x2, y2], idx) => {
-                const f = floorPlan.factor ?? 1;
+          {/* AutoCAD DXF Kat Plani (Tek <path> + useMemo ile yuksek performans) */}
+          {dxfLayer}
+
+          {/* Planlanan 10 Nokta Izgarasi (Henuz kayit edilmemis rehber noktalar) */}
+          {plannedPoints.length > 0 && (
+            <g>
+              {plannedPoints.map((pt, idx) => {
+                const px = toSvgX(pt.x);
+                const py = toSvgY(pt.y);
                 return (
-                  <line
-                    key={`dxf-s-${idx}`}
-                    x1={toSvgX(x1 * f)}
-                    y1={toSvgY(y1 * f)}
-                    x2={toSvgX(x2 * f)}
-                    y2={toSvgY(y2 * f)}
-                    stroke="#7dd3fc"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                  />
-                );
-              })}
-              {(floorPlan.circles || []).map(([cx, cy, r], idx) => {
-                const f = floorPlan.factor ?? 1;
-                return (
-                  <circle
-                    key={`dxf-c-${idx}`}
-                    cx={toSvgX(cx * f)}
-                    cy={toSvgY(cy * f)}
-                    r={Math.max(0.5, r * f * scale)}
-                    fill="none"
-                    stroke="#7dd3fc"
-                    strokeWidth="1.6"
-                  />
+                  <g key={pt.id || `plan-${idx}`} transform={`translate(${px}, ${py})`}>
+                    <circle
+                      r="6"
+                      fill={pt.done ? 'rgba(16, 185, 129, 0.22)' : 'rgba(56, 189, 248, 0.12)'}
+                      stroke={pt.done ? '#34d399' : '#38bdf8'}
+                      strokeWidth="1.2"
+                      strokeDasharray={pt.done ? undefined : '2.5 2.5'}
+                    />
+                    <text
+                      y="15"
+                      textAnchor="middle"
+                      className={`font-mono text-[8.5px] font-semibold ${pt.done ? 'fill-emerald-300' : 'fill-sky-300/80'}`}
+                    >
+                      {pt.label || `N${idx + 1}`}
+                    </text>
+                  </g>
                 );
               })}
             </g>

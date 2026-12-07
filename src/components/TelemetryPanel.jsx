@@ -147,7 +147,7 @@ export default function TelemetryPanel({
                     </span>
                   </div>
                   <span className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${getBadgeStyle(b.rssi, b.active)}`}>
-                    {b.active ? `${b.rssi.toFixed(1)} dBm` : 'Pasif'}
+                    {b.active && b.rssi != null ? `${b.rssi.toFixed(1)} dBm` : 'Pasif'}
                   </span>
                 </div>
 
@@ -169,7 +169,7 @@ export default function TelemetryPanel({
                   </div>
                   <div className="flex items-center gap-1 font-mono text-xs text-slate-300 min-w-[60px] justify-end">
                     <Signal className="h-3 w-3 text-slate-500" />
-                    {b.active ? `${b.distance.toFixed(2)} m` : '—'}
+                    {b.active && b.distance != null ? `${b.distance.toFixed(2)} m` : '—'}
                   </div>
                 </div>
 

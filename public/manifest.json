@@ -1,0 +1,19 @@
+{
+  "name": "TÜBİTAK BLE Konumlandırma",
+  "short_name": "TÜBİTAK BLE",
+  "description": "2.4 GHz BLE İç Mekân Konumlandırma, 2D Kalman, AutoCAD DXF Kat Planı ve Yapay Zeka Fingerprinting",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#060913",
+  "theme_color": "#060913",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

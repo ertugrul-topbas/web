@@ -46,12 +46,13 @@ function parseLine(rawLine) {
   pushLog(line);
 
   const beaconMatch = line.match(
-    /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?/i
+    /TUBITAK_B(\d+)\s*\|\s*RSSI:\s*([-\d.]+)\s*dBm\s*\|\s*Mesafe:\s*([-\d.]+)\s*m\s*\|\s*Konum:\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)(?:\s*\|\s*Pil:\s*%(\d+)\s*\(([\d.]+)V\))?(?:\s*\|\s*Paket:\s*(\d+))?/i
   );
   if (beaconMatch) {
     const id = parseInt(beaconMatch[1], 10);
     const prev = state.beacons[id] || {};
     const hasBattery = beaconMatch[7] !== undefined && beaconMatch[8] !== undefined;
+    const pkts = beaconMatch[9] !== undefined ? parseInt(beaconMatch[9], 10) : 1;
     state.beacons[id] = {
       id,
       name: `TUBITAK_B${String(id).padStart(2, '0')}`,
@@ -60,12 +61,14 @@ function parseLine(rawLine) {
       x: parseFloat(beaconMatch[4]),
       y: parseFloat(beaconMatch[5]),
       z: parseFloat(beaconMatch[6]),
-      batteryPercent: hasBattery ? parseInt(beaconMatch[7], 10) : (prev.batteryPercent ?? null),
+      batteryPercent: hasBattery
+        ? Math.max(0, Math.min(100, parseInt(beaconMatch[7], 10)))
+        : (prev.batteryPercent ?? null),
       batteryVoltage: hasBattery ? parseFloat(beaconMatch[8]) : (prev.batteryVoltage ?? null),
       lastSeen: Date.now()
     };
     state.lastUpdate = Date.now();
-    broadcast({ type: 'state', data: state });
+    broadcast({ type: 'state', data: { ...state, lastPackets: pkts } });
     return;
   }
 

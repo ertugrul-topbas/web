@@ -16,9 +16,12 @@ import {
   BatteryWarning,
   X,
   Activity,
-  Brain
+  Brain,
+  PanelRight,
+  Unplug
 } from 'lucide-react';
 import CartesianMap from './components/CartesianMap.jsx';
+import TelemetryPanel from './components/TelemetryPanel.jsx';
 import BeaconsBatteryPage from './components/BeaconsBatteryPage.jsx';
 import KalmanSettingsPage from './components/KalmanSettingsPage.jsx';
 import AiTrainingPage from './components/AiTrainingPage.jsx';
@@ -135,6 +138,7 @@ export default function App() {
   const [showMotionBlur, setShowMotionBlur] = useState(true);
   const [showRawMarker, setShowRawMarker] = useState(true);
   const [showUncertainty, setShowUncertainty] = useState(true);
+  const [showTelemetryPanel, setShowTelemetryPanel] = useState(true);
   const [selectedBeaconId, setSelectedBeaconId] = useState(null);
 
   // Canli Telemetri Verileri
@@ -179,6 +183,9 @@ export default function App() {
   const liveTelemetryRef = useRef(liveTelemetry);
 
   const webSerialPortRef = useRef(null);
+  const webSerialReaderRef = useRef(null);
+  const webSerialPipeDoneRef = useRef(null);
+  const webSerialManualCloseRef = useRef(false);
   const bleScanRef = useRef(null);
   const bleListenerRef = useRef(null);
   const engineRef = useRef(new BrowserPositioningEngine(rfConfig, room, beaconsConfig));
@@ -528,15 +535,56 @@ export default function App() {
             if (d.beacons && Object.keys(d.beacons).length > 0) {
               setLiveTelemetry((prev) => ({ ...prev, ...d.beacons }));
             }
+            if (typeof d.lastPackets === 'number' && d.lastPackets > 0) {
+              bumpBenchPackets(d.lastPackets);
+            }
             if (d.receiver && d.receiver.valid) {
-              applyExternalPosition(
-                d.receiver.x,
-                d.receiver.y,
-                d.receiver.z,
-                d.receiver.activeCount,
-                true,
-                d.beacons
-              );
+              const mode = positioningModeRef.current;
+              if (mode !== 'trilateration' && d.beacons) {
+                const mergedBeacons = {};
+                for (const [idStr, cfg] of Object.entries(beaconsConfigRef.current)) {
+                  const liveB = d.beacons[idStr] || d.beacons[Number(idStr)];
+                  mergedBeacons[idStr] = {
+                    ...cfg,
+                    ...(liveB || {}),
+                    enabled: cfg.enabled
+                  };
+                }
+                const aiRec = resolveReceiverPosition({
+                  beacons: mergedBeacons,
+                  receiver: {
+                    ...d.receiver,
+                    rawX: d.receiver.x,
+                    rawY: d.receiver.y,
+                    vx: 0,
+                    vy: 0,
+                    speed: 0,
+                    uncertainty: 0.5,
+                    valid: true
+                  }
+                });
+                if (aiRec) {
+                  setReceiver(aiRec);
+                } else {
+                  applyExternalPosition(
+                    d.receiver.x,
+                    d.receiver.y,
+                    d.receiver.z,
+                    d.receiver.activeCount,
+                    true,
+                    d.beacons
+                  );
+                }
+              } else {
+                applyExternalPosition(
+                  d.receiver.x,
+                  d.receiver.y,
+                  d.receiver.z,
+                  d.receiver.activeCount,
+                  true,
+                  d.beacons
+                );
+              }
             }
             if (Array.isArray(d.logs)) setLogs(d.logs);
           }
@@ -682,6 +730,35 @@ export default function App() {
 
   useEffect(() => () => stopPhoneBle(), []);
 
+  // Telefon BLE taramasi acikken ekranin kapanmasini engelle (Screen Wake Lock)
+  useEffect(() => {
+    if (!phoneBleActive || !('wakeLock' in navigator)) return;
+    let wakeLock = null;
+    let cancelled = false;
+
+    const acquire = async () => {
+      try {
+        if (!cancelled && document.visibilityState === 'visible') {
+          wakeLock = await navigator.wakeLock.request('screen');
+        }
+      } catch {
+        // Desteklenmiyorsa veya pil tasarrufundaysa sessizce gec
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') acquire();
+    };
+
+    acquire();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (wakeLock) wakeLock.release().catch(() => {});
+    };
+  }, [phoneBleActive]);
+
   // 3) Demo / Simulasyon Modu (Gercek 2D Kalman filtresi + gurultulu ham olcum gosterimi!)
   useEffect(() => {
     if (!demoMode) return;
@@ -736,24 +813,80 @@ export default function App() {
     return () => clearInterval(timer);
   }, [demoMode, beaconsConfig]);
 
-  // 4) Web Serial API (PC'den dogrudan USB)
+  // 4) Web Serial API (PC'den dogrudan USB — Baglan & Guvenli Baglanti Kesme)
+  const disconnectWebSerial = async (silent = false) => {
+    webSerialManualCloseRef.current = true;
+    try {
+      if (webSerialReaderRef.current) {
+        await webSerialReaderRef.current.cancel();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (webSerialPipeDoneRef.current) {
+        await webSerialPipeDoneRef.current.catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (webSerialPortRef.current) {
+        await webSerialPortRef.current.close();
+      }
+    } catch {
+      // ignore
+    }
+    webSerialReaderRef.current = null;
+    webSerialPipeDoneRef.current = null;
+    webSerialPortRef.current = null;
+    setSerialConnected(false);
+    setSerialPortName(null);
+    if (!silent) {
+      setLogs((prev) => [...prev.slice(-35), { ts: Date.now(), text: '[USB] Seri port bağlantısı kapatıldı.' }]);
+    }
+  };
+
+  useEffect(() => {
+    if (!('serial' in navigator)) return;
+    const onDisconnect = (e) => {
+      if (webSerialPortRef.current && e.target === webSerialPortRef.current) {
+        webSerialReaderRef.current = null;
+        webSerialPipeDoneRef.current = null;
+        webSerialPortRef.current = null;
+        setSerialConnected(false);
+        setSerialPortName(null);
+        setBenchRunning(false);
+        setBleHelpModal('USB alıcı bağlantısı kesildi! Kabloyu kontrol edip tekrar "USB Alıcı" butonuna basın.');
+      }
+    };
+    navigator.serial.addEventListener('disconnect', onDisconnect);
+    return () => {
+      navigator.serial.removeEventListener('disconnect', onDisconnect);
+      disconnectWebSerial(true);
+    };
+  }, []);
+
   const connectWebSerial = async () => {
     if (!('serial' in navigator)) {
       setBleHelpModal('Tarayıcınız Web Serial API desteklemiyor (PC Chrome/Edge gereklidir).');
       return;
     }
     try {
+      webSerialManualCloseRef.current = false;
       const port = await navigator.serial.requestPort();
       await port.open({ baudRate: 115200 });
       webSerialPortRef.current = port;
+      setBleHelpModal(null);
       setDemoMode(false);
       stopPhoneBle();
       setSerialConnected(true);
       setSerialPortName('WebSerial');
 
       const decoder = new TextDecoderStream();
-      port.readable.pipeTo(decoder.writable);
+      webSerialPipeDoneRef.current = port.readable.pipeTo(decoder.writable);
       const reader = decoder.readable.getReader();
+      webSerialReaderRef.current = reader;
       let buffer = '';
 
       while (true) {
@@ -790,7 +923,17 @@ export default function App() {
         }
       }
     } catch (err) {
-      console.error('Web Serial hatasi:', err);
+      if (!webSerialManualCloseRef.current && err?.name !== 'NotFoundError') {
+        console.error('Web Serial hatasi:', err);
+        setBleHelpModal(`USB alıcı bağlantısı kesildi veya açılamadı (${err?.message || err}).`);
+      }
+    } finally {
+      if (webSerialPortRef.current) {
+        await disconnectWebSerial(true);
+      } else {
+        setSerialConnected(false);
+        setSerialPortName(null);
+      }
     }
   };
 
@@ -802,11 +945,15 @@ export default function App() {
       .map((cfg) => {
         const live = liveTelemetry[cfg.id] || {};
         const lastSeen = live.lastSeen || 0;
+        const clampedBat =
+          live.batteryPercent !== null && live.batteryPercent !== undefined && Number.isFinite(live.batteryPercent)
+            ? Math.max(0, Math.min(100, Math.round(live.batteryPercent)))
+            : null;
         return {
           ...cfg,
           rssi: live.rssi ?? null,
           distance: live.distance ?? null,
-          batteryPercent: live.batteryPercent ?? null,
+          batteryPercent: clampedBat,
           batteryVoltage: live.batteryVoltage ?? null,
           lastSeen,
           active: cfg.enabled && lastSeen > 0 && now - lastSeen < 8500
@@ -923,7 +1070,20 @@ export default function App() {
 
   // Yapay Zeka (Fingerprinting & MLP) Yonetim Fonksiyonlari
   const handleAddFingerprint = (fp) => {
-    setFingerprints((prev) => [...prev, fp]);
+    setFingerprints((prev) => {
+      // Ayni planId veya ayni koordinata (<5 cm) tekrar olcum yapildiysa eskisini guncelle
+      const existingIdx = prev.findIndex(
+        (item) =>
+          (fp.planId && item.planId === fp.planId) ||
+          (Math.hypot(item.x - fp.x, item.y - fp.y) < 0.05)
+      );
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        next[existingIdx] = { ...fp, id: prev[existingIdx].id };
+        return next;
+      }
+      return [...prev, fp];
+    });
   };
 
   const handleDeleteFingerprint = (id) => {
@@ -1226,15 +1386,42 @@ export default function App() {
                 )}
               </div>
 
-              {!serialConnected && !demoMode && !phoneBleActive && (
+              <div className="flex items-center gap-1.5">
+                {serialConnected && serialPortName === 'WebSerial' ? (
+                  <button
+                    onClick={() => disconnectWebSerial(false)}
+                    className="hidden sm:flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 transition"
+                  >
+                    <Unplug className="h-3.5 w-3.5" />
+                    <span>USB Kes</span>
+                  </button>
+                ) : (
+                  !serialConnected &&
+                  !demoMode &&
+                  !phoneBleActive && (
+                    <button
+                      onClick={connectWebSerial}
+                      className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500/40 transition"
+                    >
+                      <Usb className="h-3.5 w-3.5" />
+                      <span>USB Alıcı</span>
+                    </button>
+                  )
+                )}
+
                 <button
-                  onClick={connectWebSerial}
-                  className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500/40 transition"
+                  onClick={() => setShowTelemetryPanel((v) => !v)}
+                  className={`hidden lg:flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    showTelemetryPanel
+                      ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Masaüstü yan telemetri panelini aç/kapat"
                 >
-                  <Usb className="h-3.5 w-3.5" />
-                  <span>USB Alıcı</span>
+                  <PanelRight className="h-3.5 w-3.5" />
+                  <span>Telemetri</span>
                 </button>
-              )}
+              </div>
             </div>
 
             {/* CANLI KONUM & HIZ OZET SERIDI (HARITANIN USTUNDE - ROZETTEN TAMAMEN UZAK) */}
@@ -1265,21 +1452,35 @@ export default function App() {
               </div>
             </div>
 
-            {/* Tam Ekran Kartezyen Harita */}
-            <div className="flex-1 min-h-0">
-              <CartesianMap
-                beacons={mapBeaconsList}
-                receiver={receiver}
-                room={room}
-                floorPlan={floorPlan}
-                fingerprints={positioningMode !== 'trilateration' ? fingerprints : []}
-                showCircles={showCircles}
-                showMotionBlur={showMotionBlur}
-                showRawMarker={showRawMarker}
-                showUncertainty={showUncertainty}
-                selectedBeaconId={selectedBeaconId}
-                onSelectBeacon={setSelectedBeaconId}
-              />
+            {/* Tam Ekran Kartezyen Harita + Masaustunde Acilip Kapanabilir Yan Telemetri Paneli */}
+            <div className="flex flex-1 min-h-0 gap-3">
+              <div className="flex-1 min-w-0 min-h-0">
+                <CartesianMap
+                  beacons={mapBeaconsList}
+                  receiver={receiver}
+                  room={room}
+                  floorPlan={floorPlan}
+                  fingerprints={positioningMode !== 'trilateration' ? fingerprints : []}
+                  showCircles={showCircles}
+                  showMotionBlur={showMotionBlur}
+                  showRawMarker={showRawMarker}
+                  showUncertainty={showUncertainty}
+                  selectedBeaconId={selectedBeaconId}
+                  onSelectBeacon={setSelectedBeaconId}
+                />
+              </div>
+
+              {showTelemetryPanel && (
+                <aside className="hidden lg:block w-[340px] shrink-0 min-h-0">
+                  <TelemetryPanel
+                    beacons={mapBeaconsList}
+                    receiver={receiver}
+                    logs={logs}
+                    selectedBeaconId={selectedBeaconId}
+                    onSelectBeacon={setSelectedBeaconId}
+                  />
+                </aside>
+              )}
             </div>
           </section>
         )}
@@ -1338,6 +1539,7 @@ export default function App() {
             onToggleRawMarker={() => setShowRawMarker((v) => !v)}
             showUncertainty={showUncertainty}
             onToggleUncertainty={() => setShowUncertainty((v) => !v)}
+            beacons={mapBeaconsList}
             receiver={receiver}
             benchPoints={benchPoints}
             selectedPointId={selectedPointId}

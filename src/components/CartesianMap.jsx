@@ -51,14 +51,29 @@ export default function CartesianMap({
 
   const spanX = bounds.maxX - bounds.minX;
   const spanY = bounds.maxY - bounds.minY;
-  const scale = Math.min(plotW / spanX, plotH / spanY);
-  const drawW = spanX * scale;
-  const drawH = spanY * scale;
+  const aspectRatio = Math.max(spanX / spanY, spanY / spanX);
+  const isCorridorView = !floorPlan && aspectRatio > 3.5;
+
+  const uniformScale = Math.min(plotW / spanX, plotH / spanY);
+  let scaleX = uniformScale;
+  let scaleY = uniformScale;
+  if (isCorridorView) {
+    if (spanY > spanX) {
+      scaleY = plotH / spanY;
+      scaleX = Math.min(plotW / spanX, Math.max(scaleY, (plotW * 0.46) / spanX));
+    } else {
+      scaleX = plotW / spanX;
+      scaleY = Math.min(plotH / spanY, Math.max(scaleX, (plotH * 0.46) / spanY));
+    }
+  }
+  const scale = Math.min(scaleX, scaleY);
+  const drawW = spanX * scaleX;
+  const drawH = spanY * scaleY;
   const originX = padLeft + (plotW - drawW) / 2;
   const originY = padTop + (plotH - drawH) / 2 + drawH;
 
-  const toSvgX = (x) => originX + (x - bounds.minX) * scale;
-  const toSvgY = (y) => originY - (y - bounds.minY) * scale;
+  const toSvgX = (x) => originX + (x - bounds.minX) * scaleX;
+  const toSvgY = (y) => originY - (y - bounds.minY) * scaleY;
 
   const clampPan = (nextX, nextY, nextZoom) => {
     const viewW = vbWidth / nextZoom;
@@ -146,8 +161,8 @@ export default function CartesianMap({
     pt.x = e.clientX;
     pt.y = e.clientY;
     const local = pt.matrixTransform(ctm.inverse());
-    const xM = Math.max(0, Math.min(bounds.maxX, bounds.minX + (local.x - originX) / scale));
-    const yM = Math.max(0, Math.min(bounds.maxY, bounds.minY + (originY - local.y) / scale));
+    const xM = Math.max(0, Math.min(bounds.maxX, bounds.minX + (local.x - originX) / scaleX));
+    const yM = Math.max(0, Math.min(bounds.maxY, bounds.minY + (originY - local.y) / scaleY));
     onMapPick(Number(xM.toFixed(2)), Number(yM.toFixed(2)));
   };
 
@@ -175,15 +190,19 @@ export default function CartesianMap({
     targetRef.current = { x: receiver.x, y: receiver.y };
 
     const tick = (now) => {
-      const dt = lastTimeRef.current ? Math.min((now - lastTimeRef.current) / 1000, 0.05) : 0.016;
+      // Ust sinir kucuk olursa yavas telefonda isaret gercek konumun gerisinde kalir
+      const dt = lastTimeRef.current ? Math.min((now - lastTimeRef.current) / 1000, 1) : 0.016;
       lastTimeRef.current = now;
 
       const cur = currentRef.current;
       const tgt = targetRef.current;
 
       const smoothFactor = 1 - Math.exp(-5.0 * dt);
-      const nextX = cur.x + (tgt.x - cur.x) * smoothFactor;
-      const nextY = cur.y + (tgt.y - cur.y) * smoothFactor;
+      // Duzeltmeleri en fazla 3 m/s ile kaydir; ilk konum gibi buyuk farklarda bekletme
+      const gap = Math.hypot(tgt.x - cur.x, tgt.y - cur.y);
+      const step = gap > 6 ? smoothFactor : Math.min(smoothFactor, (3 * dt) / Math.max(gap, 1e-6));
+      const nextX = cur.x + (tgt.x - cur.x) * step;
+      const nextY = cur.y + (tgt.y - cur.y) * step;
 
       const vx = dt > 0.001 ? (nextX - cur.x) / dt : 0;
       const vy = dt > 0.001 ? (nextY - cur.y) / dt : 0;
@@ -284,12 +303,16 @@ export default function CartesianMap({
     );
   }, [floorPlan, originX, originY, bounds.minX, bounds.minY, scale]);
 
-  const xStep = bounds.maxX > 24 ? 5.0 : bounds.maxX > 12 ? 2.0 : bounds.maxX > 6 ? 1.0 : 0.5;
   const xTicks = [];
-  for (let x = 0; x <= bounds.maxX + 0.001; x += xStep) {
-    xTicks.push(Number(x.toFixed(2)));
+  if (isCorridorView && spanY > spanX) {
+    xTicks.push(0, Number((bounds.maxX / 2).toFixed(2)), Number(bounds.maxX.toFixed(2)));
+  } else {
+    const xStep = bounds.maxX > 24 ? 5.0 : bounds.maxX > 12 ? 2.0 : bounds.maxX > 6 ? 1.0 : 0.5;
+    for (let x = 0; x <= bounds.maxX + 0.001; x += xStep) {
+      xTicks.push(Number(x.toFixed(2)));
+    }
   }
-  const yStep = bounds.maxY > 24 ? 5.0 : bounds.maxY > 12 ? 2.0 : bounds.maxY > 6 ? 1.0 : 0.5;
+  const yStep = bounds.maxY > 40 ? 10.0 : bounds.maxY > 24 ? 5.0 : bounds.maxY > 12 ? 2.0 : bounds.maxY > 6 ? 1.0 : 0.5;
   const yTicks = [];
   for (let y = 0; y <= bounds.maxY + 0.001; y += yStep) {
     yTicks.push(Number(y.toFixed(2)));
@@ -443,7 +466,7 @@ export default function CartesianMap({
           {/* Dikey Grid (X) */}
           {xTicks.map((x) => {
             const sx = toSvgX(x);
-            const isMajor = Math.abs(x - Math.round(x)) < 0.01;
+            const isMajor = (isCorridorView && spanY > spanX) || Math.abs(x - Math.round(x)) < 0.01;
             return (
               <g key={`gx-${x}`}>
                 <line
@@ -462,7 +485,7 @@ export default function CartesianMap({
                     textAnchor="middle"
                     className="fill-slate-400 font-mono text-[13px] font-medium"
                   >
-                    {x.toFixed(0)}m
+                    {Number.isInteger(x) ? `${x}m` : `${x.toFixed(2)}m`}
                   </text>
                 )}
               </g>
@@ -683,8 +706,17 @@ export default function CartesianMap({
             const color = b.active ? getSignalColor(b.rssi) : '#64748b';
             const isSelected = selectedBeaconId === b.id;
 
-            const labelOffsetY = b.y > bounds.maxY * 0.65 ? -26 : 26;
-            const labelOffsetX = b.x < 0.3 ? 16 : b.x > bounds.maxX - 0.3 ? -16 : 0;
+            const labelOffsetY = isCorridorView && spanY > spanX ? 0 : b.y > bounds.maxY * 0.65 ? -26 : 26;
+            const labelOffsetX =
+              isCorridorView && spanY > spanX
+                ? b.x < bounds.maxX / 2
+                  ? -46
+                  : 46
+                : b.x < 0.3
+                  ? 16
+                  : b.x > bounds.maxX - 0.3
+                    ? -16
+                    : 0;
 
             return (
               <g
@@ -878,7 +910,7 @@ export default function CartesianMap({
         </div>
         <span className="font-mono text-[10.5px] text-slate-500">
           {floorPlan ? `${floorPlan.type === 'dxf' ? 'DXF' : 'Plan'} · ` : ''}
-          {bounds.maxX.toFixed(1)}m × {bounds.maxY.toFixed(1)}m
+          {bounds.maxX.toFixed(2)}m × {bounds.maxY.toFixed(2)}m
         </span>
       </div>
     </div>

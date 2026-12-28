@@ -205,9 +205,10 @@ export default function AiTrainingPage({
 
     const collectTick = () => {
       for (const b of beaconsRef.current) {
-        if (b.active && Number.isFinite(b.rssi)) {
+        // Canli tahminle ayni pencere: onceki noktadan kalan RSSI kayda karismaz
+        if (b.active && Number.isFinite(b.rssiAvg)) {
           if (!bucket[b.id]) bucket[b.id] = [];
-          bucket[b.id].push(b.rssi);
+          bucket[b.id].push(b.rssiAvg);
         }
       }
     };
@@ -274,7 +275,7 @@ export default function AiTrainingPage({
     try {
       const model = onTrainMlp();
       if (autoActivateHybrid) {
-        onChangePositioningMode('hybrid');
+        onChangePositioningMode('rfmap');
       }
       const cvTxt =
         typeof model.hybridCvMaeM === 'number'
@@ -310,7 +311,8 @@ export default function AiTrainingPage({
     { id: 'trilateration', label: 'Klasik' },
     { id: 'wknn', label: 'AI (WKNN)', disabled: fingerprints.length < 1 },
     { id: 'mlp', label: 'AI (Ensemble MLP)', disabled: !mlpModel },
-    { id: 'hybrid', label: 'Hibrit (Önerilen)', disabled: fingerprints.length < 1 }
+    { id: 'hybrid', label: 'Hibrit', disabled: fingerprints.length < 1 },
+    { id: 'rfmap', label: 'AI Harita (Önerilen)', disabled: fingerprints.length < 3 }
   ];
 
   return (
@@ -325,7 +327,7 @@ export default function AiTrainingPage({
             <div>
               <h2 className="text-sm font-bold text-white">Yapay Zeka Konumlandırma (10 Nokta Ensemble AI)</h2>
               <p className="text-[11px] text-slate-400">
-                10 noktadan temiz RSSI parmak izi topla → 5&apos;li Ensemble MLP + LOOCV doğrula → Hibrit tahmin et
+                10 noktadan temiz RSSI parmak izi topla → 5&apos;li Ensemble MLP + LOOCV doğrula → AI Harita ile konum bul
               </p>
             </div>
           </div>
@@ -685,7 +687,7 @@ export default function AiTrainingPage({
             }`}
           >
             <Brain className="h-4 w-4" />
-            <span>Eğit &amp; Hibrit Modu Aç</span>
+            <span>Eğit &amp; AI Harita Modunu Aç</span>
           </button>
 
           <button

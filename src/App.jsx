@@ -28,6 +28,7 @@ import AiTrainingPage from './components/AiTrainingPage.jsx';
 import {
   BrowserPositioningEngine,
   KalmanFilter2D,
+  aiMeasurementVar,
   DEFAULT_ROOM,
   DEFAULT_RF_CONFIG,
   DEFAULT_BEACONS_CONFIG
@@ -36,22 +37,22 @@ import { parseDxfRaw, scaleDxfToMeters } from './utils/dxfParser.js';
 import { predictWKNN, trainMLP, predictMLP, predictHybrid } from './utils/aiPositioning.js';
 
 const STORAGE_KEYS = {
-  room: 'tubitak_ble_room_v2',
+  room: 'tubitak_ble_room_v3',
   rf: 'tubitak_ble_rf_v3',
-  beacons: 'tubitak_ble_beacons_v2',
+  beacons: 'tubitak_ble_beacons_v3',
   floorPlan: 'tubitak_ble_floorplan_v1',
   fingerprints: 'tubitak_ble_fingerprints_v1',
   mlpModel: 'tubitak_ble_mlp_v1',
   positioningMode: 'tubitak_ble_pos_mode_v1',
-  benchPoints: 'tubitak_ble_bench_points_v1'
+  benchPoints: 'tubitak_ble_bench_points_v2'
 };
 
 const DEFAULT_BENCH_POINTS = [
-  { id: 1, label: 'N1', x: 1.0, y: 1.0 },
-  { id: 2, label: 'N2', x: 2.0, y: 1.5 },
-  { id: 3, label: 'N3', x: 3.0, y: 1.0 },
-  { id: 4, label: 'N4', x: 1.0, y: 2.0 },
-  { id: 5, label: 'N5', x: 3.0, y: 2.0 }
+  { id: 1, label: 'N1', x: 1.22, y: 4.0 },
+  { id: 2, label: 'N2', x: 1.22, y: 12.0 },
+  { id: 3, label: 'N3', x: 1.22, y: 20.0 },
+  { id: 4, label: 'N4', x: 1.22, y: 28.0 },
+  { id: 5, label: 'N5', x: 1.22, y: 36.0 }
 ];
 
 function loadJson(key, fallback) {
@@ -144,10 +145,10 @@ export default function App() {
   // Canli Telemetri Verileri
   const [liveTelemetry, setLiveTelemetry] = useState({});
   const [receiver, setReceiver] = useState({
-    x: 2.0,
-    y: 1.5,
-    rawX: 2.0,
-    rawY: 1.5,
+    x: 1.22,
+    y: 20.0,
+    rawX: 1.22,
+    rawY: 20.0,
     vx: 0,
     vy: 0,
     speed: 0,
@@ -189,8 +190,8 @@ export default function App() {
   const bleScanRef = useRef(null);
   const bleListenerRef = useRef(null);
   const engineRef = useRef(new BrowserPositioningEngine(rfConfig, room, beaconsConfig));
-  const externalKalmanRef = useRef(new KalmanFilter2D(rfConfig.posKalmanQ, rfConfig.posKalmanR));
   const aiKalmanRef = useRef(new KalmanFilter2D(rfConfig.posKalmanQ, rfConfig.posKalmanR));
+  const aiReceiverRef = useRef(null);
   const rfConfigRef = useRef(rfConfig);
   const roomRef = useRef(room);
   const beaconsConfigRef = useRef(beaconsConfig);
@@ -208,7 +209,6 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.beacons, JSON.stringify(beaconsConfig));
 
     engineRef.current.updateConfig(rfConfig, room, beaconsConfig);
-    externalKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
     aiKalmanRef.current.setParams(rfConfig.posKalmanQ, rfConfig.posKalmanR);
   }, [room, rfConfig, beaconsConfig]);
 
@@ -238,12 +238,19 @@ export default function App() {
   useEffect(() => {
     positioningModeRef.current = positioningMode;
     aiKalmanRef.current.reset();
+    aiReceiverRef.current = null;
     try {
       localStorage.setItem(STORAGE_KEYS.positioningMode, positioningMode);
     } catch {
       // ignore
     }
   }, [positioningMode]);
+
+  // AI Harita modunda motor, beklenen RSSI'yi egitim noktalarindan ogrenir
+  const mapFingerprints = positioningMode === 'rfmap' ? fingerprints : [];
+  useEffect(() => {
+    engineRef.current.fingerprints = mapFingerprints;
+  }, [fingerprints, positioningMode]);
 
   // Kat planini localStorage'a kaydet (buyuk gorsellerde kota hatasini yut)
   useEffect(() => {
@@ -437,13 +444,15 @@ export default function App() {
   const resolveReceiverPosition = (res) => {
     if (!res) return null;
     const mode = positioningModeRef.current;
-    if (mode === 'trilateration') return res.receiver;
+    if (mode === 'trilateration' || mode === 'rfmap') return res.receiver;
+    // Yeni cozum yoksa ayni veriyi AI Kalman'ina tekrar verme
+    if (!res.updated) return aiReceiverRef.current || res.receiver;
 
     const now = Date.now();
     const liveRssiMap = {};
     for (const b of Object.values(res.beacons || {})) {
-      if (b.enabled && Number.isFinite(b.rssi) && b.lastSeen && now - b.lastSeen <= 8500) {
-        liveRssiMap[b.id] = b.rssi;
+      if (b.enabled && Number.isFinite(b.rssiAvg)) {
+        liveRssiMap[b.id] = b.rssiAvg;
       }
     }
     const enabledIds = Object.values(beaconsConfigRef.current)
@@ -468,8 +477,15 @@ export default function App() {
     if (!aiPred) return res.receiver;
 
     const cfg = rfConfigRef.current;
-    const kf = aiKalmanRef.current.update(aiPred.x, aiPred.y, now, roomRef.current);
-    return {
+    // Hibrit: RF modelinin olcumunu de ayni Kalman'da birlestir
+    if (mode === 'hybrid' && res.receiver.rawVarX) {
+      const rec = res.receiver;
+      aiKalmanRef.current.update(rec.rawX, rec.rawY, now, roomRef.current, rec.rawVarX, rec.rawVarY);
+    }
+    const kf = aiKalmanRef.current.update(
+      aiPred.x, aiPred.y, now, roomRef.current, aiMeasurementVar(roomRef.current)
+    );
+    aiReceiverRef.current = {
       ...res.receiver,
       x: cfg.posKalmanEnabled ? kf.x : aiPred.x,
       y: cfg.posKalmanEnabled ? kf.y : aiPred.y,
@@ -481,26 +497,7 @@ export default function App() {
       uncertainty: kf.uncertainty,
       valid: true
     };
-  };
-
-  // Disaridan gelen ham konum (USB/WebSocket) uzerinde 2D Kalman uygula
-  const applyExternalPosition = (rawX, rawY, z, activeCount, valid, beaconsSnapshot) => {
-    const cfg = rfConfigRef.current;
-    const kf = externalKalmanRef.current.update(rawX, rawY, Date.now(), roomRef.current);
-    const nextRec = {
-      x: cfg.posKalmanEnabled ? kf.x : rawX,
-      y: cfg.posKalmanEnabled ? kf.y : rawY,
-      rawX,
-      rawY,
-      vx: kf.vx,
-      vy: kf.vy,
-      speed: kf.speed,
-      uncertainty: kf.uncertainty,
-      z: z ?? roomRef.current.fixedZ,
-      activeCount,
-      valid
-    };
-    setReceiver(nextRec);
+    return aiReceiverRef.current;
   };
 
   // 1) WebSocket Koprusu (Yerel ag / PC USB alici)
@@ -517,6 +514,7 @@ export default function App() {
     let ws;
     let retryTimer;
     let cancelled = false;
+    const seen = {};
 
     const connect = () => {
       if (cancelled) return;
@@ -532,59 +530,22 @@ export default function App() {
             const d = msg.data;
             setSerialConnected(Boolean(d.connected));
             setSerialPortName(d.port || null);
-            if (d.beacons && Object.keys(d.beacons).length > 0) {
-              setLiveTelemetry((prev) => ({ ...prev, ...d.beacons }));
+            // Konumu alicinin sabit oda olculeri degil, buradaki beacon koordinatlari belirler
+            for (const b of Object.values(d.beacons || {})) {
+              const isNew = seen[b.id] !== undefined && seen[b.id] !== b.lastSeen;
+              seen[b.id] = b.lastSeen;
+              if (!isNew) continue;
+              const res = engineRef.current.ingestReading(b.id, b.rssi, {
+                percent: b.batteryPercent,
+                voltage: b.batteryVoltage
+              });
+              if (res) {
+                setLiveTelemetry(res.beacons);
+                setReceiver(resolveReceiverPosition(res));
+              }
             }
             if (typeof d.lastPackets === 'number' && d.lastPackets > 0) {
               bumpBenchPackets(d.lastPackets);
-            }
-            if (d.receiver && d.receiver.valid) {
-              const mode = positioningModeRef.current;
-              if (mode !== 'trilateration' && d.beacons) {
-                const mergedBeacons = {};
-                for (const [idStr, cfg] of Object.entries(beaconsConfigRef.current)) {
-                  const liveB = d.beacons[idStr] || d.beacons[Number(idStr)];
-                  mergedBeacons[idStr] = {
-                    ...cfg,
-                    ...(liveB || {}),
-                    enabled: cfg.enabled
-                  };
-                }
-                const aiRec = resolveReceiverPosition({
-                  beacons: mergedBeacons,
-                  receiver: {
-                    ...d.receiver,
-                    rawX: d.receiver.x,
-                    rawY: d.receiver.y,
-                    vx: 0,
-                    vy: 0,
-                    speed: 0,
-                    uncertainty: 0.5,
-                    valid: true
-                  }
-                });
-                if (aiRec) {
-                  setReceiver(aiRec);
-                } else {
-                  applyExternalPosition(
-                    d.receiver.x,
-                    d.receiver.y,
-                    d.receiver.z,
-                    d.receiver.activeCount,
-                    true,
-                    d.beacons
-                  );
-                }
-              } else {
-                applyExternalPosition(
-                  d.receiver.x,
-                  d.receiver.y,
-                  d.receiver.z,
-                  d.receiver.activeCount,
-                  true,
-                  d.beacons
-                );
-              }
             }
             if (Array.isArray(d.logs)) setLogs(d.logs);
           }
@@ -650,6 +611,9 @@ export default function App() {
     try {
       setDemoMode(false);
       engineRef.current = new BrowserPositioningEngine(rfConfig, room, beaconsConfig);
+      engineRef.current.fingerprints = mapFingerprints;
+      aiKalmanRef.current.reset();
+      aiReceiverRef.current = null;
 
       const scan = await navigator.bluetooth.requestLEScan({
         acceptAllAdvertisements: true,
@@ -769,6 +733,7 @@ export default function App() {
       t += 0.28;
       const curRoom = roomRef.current;
       demoEngine.updateConfig(rfConfigRef.current, curRoom, beaconsConfig);
+      demoEngine.fingerprints = positioningModeRef.current === 'rfmap' ? fingerprintsRef.current : [];
 
       const trueX = curRoom.maxX * (0.5 + 0.34 * Math.sin(t * 0.65));
       const trueY = curRoom.maxY * (0.5 + 0.34 * Math.sin(t * 1.05 + 0.5));
@@ -792,7 +757,8 @@ export default function App() {
           rfConfigRef.current.txPower1m -
           10 * rfConfigRef.current.pathLossN * Math.log10(dTrue) +
           (Math.random() - 0.5) * 7.0;
-        lastRes = demoEngine.ingestReading(b.id, noisyRssi, simBat[b.id] || { percent: 72, voltage: 3.88 });
+        const res = demoEngine.ingestReading(b.id, noisyRssi, simBat[b.id] || { percent: 72, voltage: 3.88 });
+        if (!lastRes?.updated) lastRes = res;
       });
 
       if (lastRes) {
@@ -952,6 +918,7 @@ export default function App() {
         return {
           ...cfg,
           rssi: live.rssi ?? null,
+          rssiAvg: live.rssiAvg ?? null,
           distance: live.distance ?? null,
           batteryPercent: clampedBat,
           batteryVoltage: live.batteryVoltage ?? null,
@@ -1361,8 +1328,8 @@ export default function App() {
                   <button
                     onClick={() => {
                       const order = mlpModel
-                        ? ['trilateration', 'wknn', 'mlp', 'hybrid']
-                        : ['trilateration', 'wknn'];
+                        ? ['trilateration', 'wknn', 'mlp', 'hybrid', 'rfmap']
+                        : ['trilateration', 'wknn', ...(fingerprints.length >= 3 ? ['rfmap'] : [])];
                       const next = order[(order.indexOf(positioningMode) + 1) % order.length];
                       setPositioningMode(next);
                     }}
@@ -1380,7 +1347,9 @@ export default function App() {
                           ? 'Mod: AI (WKNN)'
                           : positioningMode === 'mlp'
                             ? 'Mod: AI (MLP)'
-                            : 'Mod: Hibrit'}
+                            : positioningMode === 'hybrid'
+                              ? 'Mod: Hibrit'
+                              : 'Mod: AI Harita'}
                     </span>
                   </button>
                 )}

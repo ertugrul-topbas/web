@@ -26,6 +26,22 @@ export function generateTenPointPlan(room) {
   const maxX = Math.max(1.0, Number(room?.maxX) || 4.0);
   const maxY = Math.max(1.0, Number(room?.maxY) || 3.0);
 
+  // Koridor: 10 noktayi uzun eksen boyunca esit dagit. Oda plani 50 m'de yalnizca 3 ayri
+  // mesafe uretir ve AI koridorun basini/sonunu hic ogrenemez.
+  const longSide = Math.max(maxX, maxY);
+  if (longSide / Math.min(maxX, maxY) >= 4) {
+    return Array.from({ length: 10 }, (_, i) => {
+      const along = Number((0.5 + (i / 9) * (longSide - 1)).toFixed(2));
+      return {
+        id: `cor_${i + 1}`,
+        label: `N${String(i + 1).padStart(2, '0')} · Koridor ${along.toFixed(1)} m`,
+        shortLabel: `N${i + 1}`,
+        x: maxY >= maxX ? Number((maxX / 2).toFixed(2)) : along,
+        y: maxY >= maxX ? along : Number((maxY / 2).toFixed(2))
+      };
+    });
+  }
+
   // Oda kenarlarindan %12 iceride 4 kose + 4 kenar ortasi + 2 ic merkez = 10 nokta
   const mx = 0.12;
   const my = 0.14;
@@ -140,9 +156,6 @@ export function predictWKNN(samples, liveRssiMap, beaconIds, room, k = 3) {
   const activeLiveIds = beaconIds.filter((id) => Number.isFinite(liveRssiMap?.[id]));
   if (activeLiveIds.length === 0) return null;
 
-  const liveMean =
-    activeLiveIds.reduce((s, id) => s + liveRssiMap[id], 0) / activeLiveIds.length;
-
   const scored = [];
   for (const s of samples) {
     let absDistSq = 0;
@@ -181,6 +194,8 @@ export function predictWKNN(samples, liveRssiMap, beaconIds, room, k = 3) {
           (acc, id) => acc + (s.rssiMap?.[id] ?? s.rssiMap?.[String(id)]),
           0
         ) / commonIds.length;
+      // Iki ortalama da ayni beacon kumesinden alinmali, yoksa bagil profil kayar
+      const liveMean = commonIds.reduce((acc, id) => acc + liveRssiMap[id], 0) / commonIds.length;
       let relSq = 0;
       for (const id of commonIds) {
         const lRel = liveRssiMap[id] - liveMean;

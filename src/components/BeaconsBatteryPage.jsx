@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 
 // Mobil klavyede rahat silme ve hem nokta (2.8) hem virgul (2,8) destekleyen sayi kutusu
-function DecimalInput({ value, min = 0, max = 50, onCommit, className = '' }) {
+function DecimalInput({ value, min = 0, max = 200, onCommit, className = '' }) {
   const [text, setText] = useState(String(value));
   const [focused, setFocused] = useState(false);
 
@@ -142,7 +142,7 @@ export default function BeaconsBatteryPage({
         <div>
           <h2 className="text-sm font-bold text-white">Beacon Düğümleri & Pil Durumu</h2>
           <p className="text-[11px] text-slate-400">
-            Oda: {room.maxX.toFixed(1)}m × {room.maxY.toFixed(1)}m (Z={room.fixedZ.toFixed(1)}m)
+            Oda: {room.maxX.toFixed(2)}m × {room.maxY.toFixed(2)}m (Z={room.fixedZ.toFixed(1)}m)
           </p>
         </div>
 
@@ -333,7 +333,7 @@ export default function BeaconsBatteryPage({
                   />
                   <span className="font-mono text-xs font-bold text-slate-100">{b.name}</span>
                   <span className="font-mono text-[10.5px] text-slate-500">
-                    ({b.x.toFixed(1)}, {b.y.toFixed(1)}, {b.z.toFixed(1)})
+                    ({b.x.toFixed(2)}, {b.y.toFixed(2)}, {b.z.toFixed(1)})
                   </span>
                 </div>
 
